@@ -20,6 +20,7 @@ Measured with [`sho0501/Lumine2-EN-W4A16`](https://huggingface.co/sho0501/Lumine
 | Configuration | Platform / Build | Warm Avg Latency | Decode / Notes | Peak VRAM |
 |---|---|---:|---|---:|
 | **RTX 4070 12 GB** *(Streaming FP8 Prefill + Marlin DLL)* | **Native Windows** (zero build) | **348.6 ms** *(best `328.9 ms`)* | `decode = 49.0 ms`, `MAX_LEN=16384` | **11.0 GB** *(`9.0 GB` w/ `EMBED_TOKENS_CPU=1`)* |
+| **RTX 4070 12 GB + Prune 0.50 + STC-Cacher 0.60** *(fastest settings, launcher default)* | **Native Windows** (zero build) | **197.6 ms** *(best `190.1 ms`)* static / low-motion; **~260–275 ms** normal / high-motion | STC static skip active in static scenes; measured range `261.9–287.9 ms` in motion | **11.0 GB** *(`9.0 GB` w/ `EMBED_TOKENS_CPU=1`)* |
 | **Modal L4 24 GB** *(Resident FP8 Prefill + Marlin)* | Linux | **366.7 ms** *(P50 `368.3 ms`)* | `decode = 81.8 ms`, MTP `97%`, Action Grammar `100%` | **16.4 GB** |
 | **Official RTX 5090 D v2** *(Upstream FP8)* | Linux | **136 ms** | Upstream reference | **14.1 GB** |
 
@@ -92,6 +93,8 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
 On **350–400 ms class GPUs** (RTX 4070 ~349 ms, Modal L4 ~367 ms), a default 200 ms action batch finishes executing before the next prediction arrives, causing periodic stop-and-go pauses. Matching execution pacing to inference speed (**~1/2x speed via `--time-scale 1.8`–`2.0`**) lets the next inference arrive cleanly inside the batch boundary so movement and camera motion stay continuous.
+
+**With the fastest settings ON on a local RTX 4070** (Prune 0.50 + STC-Cacher 0.60: 197.6 ms in static / low-motion scenes, ~260–275 ms in normal motion), inference is fast enough that **`--time-scale 1.2`–`1.4`** is the sweet spot. Keep `1.8`–`2.0` when compression is OFF (`VISION_PRUNE_KEEP_RATIO=1.0`, `STC_CACHER_ENABLE=0`) or when the server runs on Modal L4.
 
 **Recommended launch command (Windowed game + RTX 4070 / L4):**
 
@@ -186,6 +189,15 @@ STC active 0.60):
 On a low-motion segment the ViT drops further (73.4 → 42.4 ms, and ~10 ms on
 fully static frames). Restore 100% accuracy any time with
 `VISION_PRUNE_KEEP_RATIO=1.0` and `STC_CACHER_ENABLE=0`.
+
+Also measured on a real **RTX 4070 12 GB, native Windows** (zero build,
+Streaming FP8, `MAX_LEN=16384`, `KV_CACHE_DTYPE=fp8`): without compression
+the full 720p loop is 348.6 ms warm average at 11.0 GB VRAM. With the
+fastest settings (Prune 0.50 + STC-Cacher 0.60) it drops to **197.6 ms**
+(best 190.1 ms, under 200 ms) in static / low-motion scenes where the STC
+static skip engages, and **~260–275 ms** (measured 261.9–287.9 ms) in
+normal / high-motion scenes — at the same 11.0 GB VRAM (11272 MiB /
+12282 MiB; ~9.0 GB with `EMBED_TOKENS_CPU=1`).
 
 **Windows:** `server\start_windows.bat` applies the fastest settings
 automatically when the variables are not already set.

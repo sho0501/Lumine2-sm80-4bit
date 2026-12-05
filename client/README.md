@@ -124,7 +124,9 @@ server inference takes 350–400 ms per step (RTX 4070 / L4 class GPUs).
 - `--time-scale FLOAT` (default 1.0): multiplier for each 33 ms action
   slice. When inference exceeds ~200 ms, stretch slices so key/mouse
   actions are not cut short — **1.4–1.8 is recommended** for 350–400 ms
-  servers.
+  servers. With the server's fastest settings ON on a local RTX 4070
+  (197.6 ms static / low-motion, ~260–275 ms normal motion), **1.2–1.4**
+  fits better; use 1.8–2.0 when compression is OFF or on Modal L4.
 - `--crop-window` + `--process-name EXE`: capture only the target window's
   client area (`GetClientRect` + `ClientToScreen`) instead of the full
   monitor, then resize to 1280×720. `--process-name` selects/focuses the
