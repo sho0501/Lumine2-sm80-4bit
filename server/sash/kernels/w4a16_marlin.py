@@ -182,6 +182,31 @@ if _HAS_TRITON:
         )
 
 
+def _select_w4a16_triton_config(
+    m: int,
+    n: int,
+    group_size: int,
+) -> tuple[int, int, int, int, int]:
+    """Select (BLOCK_M, BLOCK_N, BLOCK_K, num_warps, num_stages) within 99 KB SMEM (SM86/SM89)."""
+    block_k = min(64, group_size)
+    if m <= 8:
+        block_m = 16
+        block_n = 16 if n <= 4096 else 32
+        num_warps = 4
+        num_stages = 2
+    elif m <= 64:
+        block_m = 32
+        block_n = 64
+        num_warps = 4
+        num_stages = 2
+    else:
+        block_m = 64
+        block_n = 64
+        num_warps = 4
+        num_stages = 2
+    return block_m, block_n, block_k, num_warps, num_stages
+
+
 def _triton_w4a16_gemm(
     x: torch.Tensor,
     w_packed: torch.Tensor,
@@ -197,17 +222,7 @@ def _triton_w4a16_gemm(
     assert K % group_size == 0
 
     out = torch.empty((M, N), dtype=x.dtype, device=x.device)
-    block_k = min(128, group_size)
-    if M <= 8:
-        block_m = 16
-        block_n = 16 if N <= 4096 else 32
-        num_warps = 4
-        num_stages = 3
-    else:
-        block_m = 32 if M <= 64 else 64
-        block_n = 64
-        num_warps = 4 if block_m == 32 else 8
-        num_stages = 3
+    block_m, block_n, block_k, num_warps, num_stages = _select_w4a16_triton_config(M, N, group_size)
 
     grid = (triton.cdiv(M, block_m), triton.cdiv(N, block_n))
     _w4a16_gemm_kernel[grid](

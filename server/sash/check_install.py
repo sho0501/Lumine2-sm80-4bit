@@ -320,14 +320,15 @@ def main():
                 result['paged_fp8_kv_smoke'] = f'skipped (SM{capability[0]}{capability[1]} has no hardware FP8; using bf16 KV)'
                 result['sm120_fmha_smoke'] = result['sm120_fmha']
 
-            # W4A16 linear smoke check (CUDA Triton/Marlin path)
+            # W4A16 linear smoke check (CUDA Triton/Marlin path: Decode M=1/4 & Prefill M=128/893)
             from sash.kernels.w4a16_marlin import W4A16MarlinLinear
             wp_test = torch.zeros((64, 16), dtype=torch.int32, device='cuda')
             ws_test = torch.ones((64, 1), dtype=torch.bfloat16, device='cuda')
             lin_test = W4A16MarlinLinear(wp_test, ws_test, group_size=128)
-            x_test = torch.randn((1, 4, 128), dtype=torch.bfloat16, device='cuda')
-            y_test = lin_test(x_test)
-            assert y_test.shape == (1, 4, 64) and torch.isfinite(y_test).all()
+            for m_smoke in (1, 4, 128, 893):
+                x_test = torch.randn((1, m_smoke, 128), dtype=torch.bfloat16, device='cuda')
+                y_test = lin_test(x_test)
+                assert y_test.shape == (1, m_smoke, 64) and torch.isfinite(y_test).all()
             result['w4a16_smoke'] = f'passed (backend={lin_test.backend})'
             if capability == (9, 0) and ATTENTION_BACKEND == 'fa3':
                 kc_bf = torch.zeros(1, 512, 4, 256, device='cuda', dtype=torch.bfloat16)

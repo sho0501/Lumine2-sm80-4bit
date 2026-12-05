@@ -520,6 +520,8 @@ def fp8w_bf16a_gemm(x, w_fp8, w_scale):
     x2d = x.reshape(m, k).contiguous()
     out = torch.empty(m, n, dtype=torch.bfloat16, device=x.device)
     bn, bk, stages, warps = cfg
+    if get_arch_profile(x.device).is_sm80_family:
+        stages = min(stages, 2)
     _fp8w_bf16a_kernel.fn[(triton.cdiv(n, bn),)](
         x2d, w_fp8, w_scale.flatten(), out, m, n, k,
         x2d.stride(0), x2d.stride(1), w_fp8.stride(0), w_fp8.stride(1),

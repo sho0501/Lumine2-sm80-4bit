@@ -19,6 +19,7 @@ from sash.kernels.w4a16_marlin import (
     BF16Linear,
     W4A16MarlinLinear,
     W8A16Linear,
+    _select_w4a16_triton_config,
     detect_weight_quant,
     embed_lookup,
     unpack_int4_nk_to_bf16,
@@ -134,6 +135,21 @@ class W4A16LinearTests(unittest.TestCase):
         ref2 = F.linear(x, q2.to(torch.bfloat16) * s2.repeat_interleave(gs, dim=1))
         torch.testing.assert_close(out, torch.cat([ref1, ref2], dim=-1), rtol=0, atol=0)
 
+    def test_w4a16_triton_config_fits_sm86_sm89_smem_limit(self):
+        sm86_sm89_smem_limit = 101376
+        for m in (1, 4, 8, 16, 33, 64, 128, 893):
+            for n in (4096, 12352, 24576):
+                for gs in (32, 64, 128):
+                    with self.subTest(m=m, n=n, group_size=gs):
+                        bm, bn, bk, warps, stages = _select_w4a16_triton_config(m, n, gs)
+                        self.assertEqual(bk % 8, 0)
+                        self.assertEqual(gs % bk, 0)
+                        self.assertGreaterEqual(bk, 16)
+                        self.assertLessEqual(stages, 2)
+                        self.assertGreaterEqual(warps, 1)
+                        smem_upper = stages * (bm * bk * 2 + bn * bk * 4) + bm * bn * 4
+                        self.assertLess(smem_upper, sm86_sm89_smem_limit)
+
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
     def test_cuda_triton_w4a16_parity_and_cuda_graph(self):
         n, k, gs = 128, 256, 128
@@ -142,7 +158,7 @@ class W4A16LinearTests(unittest.TestCase):
         w_packed = _pack_sym_int4_nk(q_signed)
         lin_triton = W4A16MarlinLinear(w_packed.cuda(), scales.cuda(), group_size=gs, backend="triton")
         lin_ref = W4A16MarlinLinear(w_packed.cuda(), scales.cuda(), group_size=gs, backend="torch")
-        for m in (1, 4, 33):
+        for m in (1, 4, 33, 128, 893):
             x = torch.randn((1, m, k), dtype=torch.bfloat16, device="cuda")
             got = lin_triton(x)
             ref = lin_ref(x)
