@@ -18,6 +18,13 @@ from gymnasium import spaces
 import numpy as np
 
 from lumine2_client.env import windows_input as inputs
+from lumine2_client.env.mouse_motion import (
+    MouseInertiaDecay,
+    compute_substep_count,
+    resolve_mouse_inertia_enabled,
+    resolve_mouse_interp_hz,
+    split_mouse_substeps,
+)
 from lumine2_client.env.window_crop import (
     MOUSE_REF_HEIGHT,
     MOUSE_REF_WIDTH,
@@ -57,17 +64,29 @@ def _open_timer():
 class ActionTimer:
     """Event.wait-compatible, single-waiter timer owned by the environment.
 
-    Native timed waits release the GIL. A 10ms timeout bounds checks of the
-    existing Python stop Event; the timer itself wakes the thread at expiry.
-    Timeout wakeups never re-arm the timer or extend its original deadline.
+    Native timed waits release the GIL. A 5ms timeout bounds checks of the
+    existing Python stop Event while a perf_counter hybrid tail removes Windows
+    15.6ms sleep jitter for sub-10ms mouse substeps.
     close() serializes with a wait to avoid closing an in-use Windows handle.
     """
 
     def __init__(self):
         self._kernel = self._handle = None
+        self._winmm = None
+        self._timer_period_set = False
         self._closed = False
         self._lock = threading.Lock()
         if sys.platform == "win32":
+            try:
+                self._winmm = ctypes.WinDLL("winmm", use_last_error=True)
+                self._winmm.timeBeginPeriod.argtypes = [wintypes.UINT]
+                self._winmm.timeBeginPeriod.restype = wintypes.UINT
+                self._winmm.timeEndPeriod.argtypes = [wintypes.UINT]
+                self._winmm.timeEndPeriod.restype = wintypes.UINT
+                if self._winmm.timeBeginPeriod(1) == 0:
+                    self._timer_period_set = True
+            except (AttributeError, OSError):
+                self._winmm = None
             try:
                 self._kernel, self._handle = _open_timer()
             except OSError as exc:
@@ -82,34 +101,60 @@ class ActionTimer:
                 raise RuntimeError("Action timer is closed")
             if stop_event.is_set() or seconds <= 0:
                 return stop_event.is_set()
-            if self._handle is None:
-                return stop_event.wait(seconds)
-            # Negative relative due time, in 100ns units; one-shot timer.
-            due = ctypes.c_longlong(-max(1, math.ceil(seconds * 10_000_000)))
-            if not self._kernel.SetWaitableTimer(self._handle, ctypes.byref(due), 0,
-                                                None, None, False):
-                raise ctypes.WinError(ctypes.get_last_error())
+            deadline = time.perf_counter() + seconds
+            if self._handle is not None:
+                coarse = seconds - 0.0015
+                if coarse > 0.0005:
+                    # Negative relative due time, in 100ns units; one-shot timer.
+                    due = ctypes.c_longlong(-max(1, math.ceil(coarse * 10_000_000)))
+                    if not self._kernel.SetWaitableTimer(self._handle, ctypes.byref(due), 0,
+                                                        None, None, False):
+                        raise ctypes.WinError(ctypes.get_last_error())
+                    while not stop_event.is_set():
+                        result = self._kernel.WaitForSingleObject(self._handle, 5)
+                        if result == 0:  # WAIT_OBJECT_0
+                            break
+                        if result != 258:  # WAIT_TIMEOUT
+                            raise ctypes.WinError(ctypes.get_last_error())
+                    if stop_event.is_set():
+                        return True
+            else:
+                while not stop_event.is_set():
+                    coarse = deadline - time.perf_counter() - 0.0015
+                    if coarse <= 0.0005:
+                        break
+                    if stop_event.wait(min(0.005, coarse)):
+                        return True
             while not stop_event.is_set():
-                result = self._kernel.WaitForSingleObject(self._handle, 10)
-                if result == 0:  # WAIT_OBJECT_0
-                    return stop_event.is_set()
-                if result != 258:  # WAIT_TIMEOUT
-                    raise ctypes.WinError(ctypes.get_last_error())
+                remaining = deadline - time.perf_counter()
+                if remaining <= 0:
+                    return False
+                if remaining > 0.0005:
+                    time.sleep(0)
             return True
 
     def close(self):
         with self._lock:
-            if self._handle is not None:
-                if not self._kernel.CloseHandle(self._handle):
-                    raise ctypes.WinError(ctypes.get_last_error())
-                self._handle = None
-            self._closed = True
+            try:
+                if self._handle is not None:
+                    if not self._kernel.CloseHandle(self._handle):
+                        raise ctypes.WinError(ctypes.get_last_error())
+                    self._handle = None
+            finally:
+                if self._timer_period_set and self._winmm is not None:
+                    try:
+                        self._winmm.timeEndPeriod(1)
+                    except OSError:
+                        pass
+                    self._timer_period_set = False
+                self._closed = True
 
 
 class GeneralGameEnv(gym.Env):
     def __init__(self, obs_fps=5, action_fps=30, monitor_index=1,
                  *, stop_event=None, process_name=None,
-                 crop_window=False, time_scale=1.0, mouse_scale="auto"):
+                 crop_window=False, time_scale=1.0, mouse_scale="auto",
+                 mouse_interp_hz=None, mouse_inertia=None):
         super().__init__()
         if obs_fps <= 0 or action_fps < obs_fps:
             raise ValueError("Expected action_fps >= obs_fps > 0")
@@ -122,6 +167,11 @@ class GeneralGameEnv(gym.Env):
         self.crop_window = bool(crop_window)
         self.mouse_scale = parse_mouse_scale(mouse_scale)
         self._mouse_scaler = MouseScaler()
+        self.mouse_interp_hz = resolve_mouse_interp_hz(mouse_interp_hz)
+        self.mouse_inertia_enabled = resolve_mouse_inertia_enabled(value=mouse_inertia)
+        self.mouse_substeps = compute_substep_count(self.action_duration, self.mouse_interp_hz)
+        self.effective_mouse_interp_hz = self.mouse_substeps / self.action_duration
+        self._last_mouse_velocity = (0.0, 0.0)
         self._last_crop_rect = None
         self._crop_warned = False
         self.max_frame_age_seconds = MAX_FRAME_AGE_SECONDS
@@ -334,6 +384,7 @@ class GeneralGameEnv(gym.Env):
         super().reset(seed=seed)
         self._check_stop()
         self._mouse_scaler.reset()
+        self._last_mouse_velocity = (0.0, 0.0)
         self._execute_no_op_action()
         if self.process_name:
             self._attach_game()
@@ -439,7 +490,7 @@ class GeneralGameEnv(gym.Env):
                 raise RuntimeError("The selected game window has closed")
             if win32gui.GetForegroundWindow() != self.game_hwnd:
                 held_keys = self.active_keys.copy()
-                started = time.monotonic()
+                started = time.perf_counter()
                 while True:
                     self._execute_no_op_action()
                     print("Game lost focus; input paused. Switch back within 10s. "
@@ -457,7 +508,7 @@ class GeneralGameEnv(gym.Env):
                         self._set_key(key, True)
                     else:
                         break
-                self._focus_wait_seconds += time.monotonic() - started
+                self._focus_wait_seconds += time.perf_counter() - started
                 print("Game focus restored; resuming.", flush=True)
                 return True
         return False
@@ -485,6 +536,7 @@ class GeneralGameEnv(gym.Env):
         it is absent or returns False, all inputs are released here.
         """
         retain_inputs = False
+        self._last_mouse_velocity = (0.0, 0.0)
         try:
             self._assert_game_focus()
             self._executing_realtime = True
@@ -507,6 +559,23 @@ class GeneralGameEnv(gym.Env):
             raise RuntimeError(f"Input {'press' if pressed else 'release'} failed for {key!r}")
         return result
 
+    def send_mouse_delta(self, dx, dy):
+        """Send one relative mouse delta after checking stop and game focus."""
+        if dx or dy:
+            self._check_realtime_input()
+            result = inputs.move_mouse(int(dx), int(dy))
+            if result is False or result is None:
+                raise RuntimeError("Input mouse movement failed")
+
+    def create_mouse_inertia(self):
+        """Build an exponential inertia decay model from the latest slice velocity."""
+        if not self.mouse_inertia_enabled:
+            return None
+        vx, vy = self._last_mouse_velocity
+        if vx == 0.0 and vy == 0.0:
+            return None
+        return MouseInertiaDecay(vx, vy)
+
     def _check_realtime_input(self):
         self._check_stop()
         if self._executing_realtime:
@@ -519,7 +588,7 @@ class GeneralGameEnv(gym.Env):
                                    for value in mouse) or
                 abs(mouse[0]) > 10_000 or abs(mouse[1]) > 10_000 or abs(mouse[2]) > 120):
             raise ValueError("Action mouse values must be bounded integers: dx/dy <= 10000, wheel <= 120")
-        started = time.monotonic()
+        started = time.perf_counter()
         focus_wait_before = self._focus_wait_seconds
         desired = {key if key in MOUSE_BUTTON_MAPPING else key.lower() for key in keys}
         # Reserve the stop chord for the operator.
@@ -535,22 +604,34 @@ class GeneralGameEnv(gym.Env):
             self._set_key(key, True)
         x, y, wheel = mouse
         self._check_realtime_input()
-        if x or y:
-            sx, sy = self._scale_mouse_delta(x, y)
-            if sx or sy:
-                result = inputs.move_mouse(sx, sy)
-                if result is False or result is None:
-                    raise RuntimeError("Input mouse movement failed")
+        sx, sy = self._scale_mouse_delta(x, y) if (x or y) else (0, 0)
         if wheel:
             self._check_realtime_input()
             result = inputs.scroll(clicks=int(wheel))
             if result is False or result is None:
                 raise RuntimeError("Input mouse wheel failed")
+        if sx or sy:
+            self._last_mouse_velocity = (sx / self.action_duration, sy / self.action_duration)
+            if self.mouse_substeps > 1:
+                sub_xs = split_mouse_substeps(sx, self.mouse_substeps)
+                sub_ys = split_mouse_substeps(sy, self.mouse_substeps)
+                for idx, (sub_dx, sub_dy) in enumerate(zip(sub_xs, sub_ys)):
+                    self._check_realtime_input()
+                    if sub_dx or sub_dy:
+                        self.send_mouse_delta(sub_dx, sub_dy)
+                    sub_deadline = (started
+                                    + self.action_duration * ((idx + 1) / self.mouse_substeps)
+                                    + self._focus_wait_seconds - focus_wait_before)
+                    self._wait(sub_deadline - time.perf_counter())
+                return
+            self.send_mouse_delta(sx, sy)
+        else:
+            self._last_mouse_velocity = (0.0, 0.0)
         # Each slice gets its own duration. Scheduler lateness must not abort
         # the batch or squeeze its remaining slices into an expired deadline.
         deadline = (started + self.action_duration
                     + self._focus_wait_seconds - focus_wait_before)
-        self._wait(deadline - time.monotonic())
+        self._wait(deadline - time.perf_counter())
 
     def _release_keys(self, keys):
         failures = {}

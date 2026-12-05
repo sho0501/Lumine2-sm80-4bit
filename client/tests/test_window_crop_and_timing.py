@@ -262,14 +262,16 @@ class WindowCropAndTimingTests(unittest.TestCase):
 
         with patch.object(game_env.GeneralGameEnv, "_init_capture", return_value=None), \
              patch.object(game_env, "enable_dpi_awareness", return_value=True):
-            # 1. No crop_window + auto -> 1.0x passthrough
+            # 1. No crop_window + auto -> 1.0x total preserved across interpolated substeps
             env_full = game_env.GeneralGameEnv(crop_window=False, mouse_scale="auto")
             self.assertEqual(env_full._resolve_mouse_scale(), (1.0, 1.0))
+            sent_full = []
             with patch.object(env_full, "_check_realtime_input"), \
                  patch.object(env_full, "_wait"), \
-                 patch.object(game_env.inputs, "move_mouse", return_value=True) as move_mock:
+                 patch.object(game_env.inputs, "move_mouse", side_effect=lambda dx, dy: sent_full.append((dx, dy)) or True):
                 env_full._execute_one_step(((15, -9, 0), []))
-            move_mock.assert_called_once_with(15, -9)
+            self.assertEqual((sum(x for x, _ in sent_full), sum(y for _, y in sent_full)), (15, -9))
+            self.assertEqual(len(sent_full), env_full.mouse_substeps)
             env_full.close()
 
             # 2. crop_window=True (1280x720) + auto -> (1280/1920, 720/1080) with residual accumulation

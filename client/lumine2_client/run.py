@@ -5,8 +5,12 @@ from dataclasses import dataclass
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import time
 
-from lumine2_client.step_log import StepLogger
 from lumine2_client.cli import run_evaluation
+from lumine2_client.env.mouse_motion import (
+    compute_handoff_grace_seconds,
+    resolve_smooth_handoff_enabled,
+)
+from lumine2_client.step_log import StepLogger
 
 
 RETRY_BACKOFF_SECONDS = 0.25
@@ -33,22 +37,50 @@ class RetryBackoff:
 
 
 def _execute_batch(game, action, timing, release_keys, next_response=None):
+    smooth_handoff = resolve_smooth_handoff_enabled()
+    batch_duration = len(action) * game.action_duration
+    grace_seconds = (
+        compute_handoff_grace_seconds(batch_duration)
+        if smooth_handoff
+        else INPUT_HANDOFF_GRACE_SECONDS
+    )
+
     def successor_ready():
-        # While the next batch is still being inferred, release_keys (movement,
-        # from config.json) stop at the boundary. Other held inputs may bridge a
-        # short inference delay, without replaying mouse movement or actions.
+        # Hold movement/action keys briefly across batch boundaries proportionally to
+        # batch_duration, while applying decaying mouse inertia if enabled, so
+        # slow inference does not stutter movement or camera motion. When
+        # LUMINE_SMOOTH_HANDOFF=0, release_keys stop immediately and grace stays 100ms.
         if next_response is not None and not next_response.done():
-            game._release_keys(game.active_keys & release_keys)
-            if game.active_keys:
+            if not smooth_handoff:
+                game._release_keys(game.active_keys & release_keys)
+            inertia = game.create_mouse_inertia() if hasattr(game, "create_mouse_inertia") else None
+            if game.active_keys or inertia is not None:
                 started = time.perf_counter()
-                deadline = started + INPUT_HANDOFF_GRACE_SECONDS
+                deadline = started + grace_seconds
+                prev_elapsed = 0.0
+                interp_hz = getattr(game, "effective_mouse_interp_hz", 100.0)
+                inertia_tick = max(0.005, min(0.012, 1.0 / max(1.0, interp_hz)))
                 try:
                     while not next_response.done():
                         game._check_realtime_input()
-                        remaining = deadline - time.perf_counter()
+                        now = time.perf_counter()
+                        remaining = deadline - now
                         if remaining <= 0:
                             return False
-                        wait((next_response,), timeout=min(0.005, remaining))
+                        if inertia is not None and inertia.is_active(prev_elapsed):
+                            wait((next_response,), timeout=min(inertia_tick, remaining))
+                            if next_response.done():
+                                break
+                            game._check_realtime_input()
+                            elapsed = time.perf_counter() - started
+                            idx_x, idx_y = inertia.step(prev_elapsed, elapsed)
+                            prev_elapsed = elapsed
+                            if idx_x or idx_y:
+                                game.send_mouse_delta(idx_x, idx_y)
+                        else:
+                            if not game.active_keys:
+                                return False
+                            wait((next_response,), timeout=min(0.005, remaining))
                     game._check_realtime_input()
                 finally:
                     timing["action_input_grace_ms"] = (time.perf_counter() - started) * 1000

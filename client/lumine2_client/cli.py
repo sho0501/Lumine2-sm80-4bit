@@ -6,9 +6,17 @@ import math
 from pathlib import Path
 
 from lumine2_client.config import CONFIG_PATH, apply_config
+from lumine2_client.env.mouse_motion import (
+    MIN_HANDOFF_GRACE_SECONDS,
+    compute_handoff_grace_seconds,
+    compute_substep_count,
+    resolve_mouse_inertia_enabled,
+    resolve_mouse_interp_hz,
+    resolve_smooth_handoff_enabled,
+)
 from lumine2_client.env.stop_hotkey import StopController
 from lumine2_client.env.window_crop import parse_mouse_scale
-from lumine2_client.model.action_protocol import ACTION_FPS, OBS_FPS
+from lumine2_client.model.action_protocol import ACTION_FPS, NUM_CHUNK, OBS_FPS
 from lumine2_client.model.interruptible import InterruptibleModel
 from lumine2_client.paths import PROMPT_ROOT
 
@@ -37,6 +45,9 @@ def parse_args(argv=None):
                         help="Mouse dx/dy scale factor or 'auto' (default: %(default)s; "
                              "with --crop-window, 'auto' uses client_w/1920 and client_h/1080; "
                              "otherwise 1.0)")
+    parser.add_argument("--no-mouse-inertia", action="store_true",
+                        help="Disable exponential mouse inertia decay while waiting for the next "
+                             "inference batch (also controllable via LUMINE_MOUSE_INERTIA=0)")
     parser.add_argument("--max-steps", type=int, default=0, help="0 runs until Ctrl+F12")
     parser.add_argument("--execution-data-path", type=Path)
     parser.add_argument("--config", type=Path,
@@ -147,6 +158,26 @@ def run_evaluation(run_loop, argv=None):
         print("Mouse scale: auto (client_w/1920 x client_h/1080)", flush=True)
     elif args.mouse_scale != "auto" and args.mouse_scale != 1.0:
         print(f"Mouse scale: {args.mouse_scale:g}x (manual)", flush=True)
+    mouse_interp_hz = resolve_mouse_interp_hz()
+    mouse_inertia_enabled = resolve_mouse_inertia_enabled(cli_disable=args.no_mouse_inertia)
+    smooth_handoff_enabled = resolve_smooth_handoff_enabled()
+    slice_duration = (1.0 / ACTION_FPS) * args.time_scale
+    batch_duration = NUM_CHUNK * slice_duration
+    grace_duration = (
+        compute_handoff_grace_seconds(batch_duration)
+        if smooth_handoff_enabled
+        else MIN_HANDOFF_GRACE_SECONDS
+    )
+    substeps = compute_substep_count(slice_duration, mouse_interp_hz)
+    effective_hz = substeps / slice_duration
+    print(
+        f"Playback config: time_scale={args.time_scale:g}x, slice_ms={slice_duration * 1000:.1f}, "
+        f"batch_ms={batch_duration * 1000:.1f}, grace_ms={grace_duration * 1000:.1f}, "
+        f"smooth_handoff={'on' if smooth_handoff_enabled else 'off'}, "
+        f"mouse_interp_hz={effective_hz:.1f} ({substeps} substeps/slice), "
+        f"mouse_inertia={'on' if mouse_inertia_enabled else 'off'}",
+        flush=True,
+    )
     from lumine2_client.env.game_env import GeneralGameEnv
     from lumine2_client.model.client import make_model_client
     save_path = args.execution_data_path or Path(
@@ -174,7 +205,9 @@ def run_evaluation(run_loop, argv=None):
                                   process_name=args.process_name,
                                   crop_window=args.crop_window,
                                   time_scale=args.time_scale,
-                                  mouse_scale=args.mouse_scale)
+                                  mouse_scale=args.mouse_scale,
+                                  mouse_interp_hz=mouse_interp_hz,
+                                  mouse_inertia=mouse_inertia_enabled)
             try:
                 with save_path.open("a", encoding="utf-8") as fout:
                     run_loop(game, model, args, fout, system_prompt=system_prompt)

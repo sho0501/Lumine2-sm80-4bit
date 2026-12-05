@@ -179,6 +179,11 @@
       <td valign="top" style="overflow-wrap: anywhere;"><code>auto</code></td>
     </tr>
     <tr>
+      <td valign="top" style="overflow-wrap: anywhere;"><code>--no-mouse-inertia</code></td>
+      <td valign="top" style="overflow-wrap: anywhere;">关闭批次交接等待推理期间的鼠标指数衰减惯性（也可设置环境变量 <code>LUMINE_<wbr>MOUSE_<wbr>INERTIA=0</code>；平滑按键交接由 <code>LUMINE_<wbr>SMOOTH_<wbr>HANDOFF=0|1</code> 控制；亚帧鼠标插值频率默认 100&nbsp;Hz，可通过 <code>LUMINE_<wbr>MOUSE_<wbr>INTERP_<wbr>HZ</code> 调整）</td>
+      <td valign="top" style="overflow-wrap: anywhere;">关闭（默认启用惯性）</td>
+    </tr>
+    <tr>
       <td valign="top" style="overflow-wrap: anywhere;"><code>--max-steps</code></td>
       <td valign="top" style="overflow-wrap: anywhere;">最多推理次数，<code>0</code> 表示持续运行</td>
       <td valign="top" style="overflow-wrap: anywhere;"><code>0</code></td>

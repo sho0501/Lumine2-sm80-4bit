@@ -179,6 +179,11 @@ Key names follow `FORMAT_MAPPING` in `lumine2_client/model/action_protocol.py` a
       <td valign="top" style="overflow-wrap: anywhere;"><code>auto</code></td>
     </tr>
     <tr>
+      <td valign="top" style="overflow-wrap: anywhere;"><code>--no-mouse-inertia</code></td>
+      <td valign="top" style="overflow-wrap: anywhere;">Disable exponential mouse inertia decay during batch handoff waits (can also be controlled via <code>LUMINE_<wbr>MOUSE_<wbr>INERTIA=0</code>; smooth key handoff via <code>LUMINE_<wbr>SMOOTH_<wbr>HANDOFF=0|1</code>; target sub-frame interpolation rate defaults to 100&nbsp;Hz via <code>LUMINE_<wbr>MOUSE_<wbr>INTERP_<wbr>HZ</code>)</td>
+      <td valign="top" style="overflow-wrap: anywhere;">Off (inertia enabled)</td>
+    </tr>
+    <tr>
       <td valign="top" style="overflow-wrap: anywhere;"><code>--max-steps</code></td>
       <td valign="top" style="overflow-wrap: anywhere;">Maximum inference steps; 0 runs continuously</td>
       <td valign="top" style="overflow-wrap: anywhere;"><code>0</code></td>
