@@ -147,6 +147,8 @@ Stop the agent immediately at any time with **Ctrl+F12** or **Ctrl+C**.
 | `EMBED_TOKENS_CPU` | `auto` | `auto` (CPU offload + eager when VRAM `< 10 GB`; GPU + CUDA Graph when `>= 10 GB`), `1` (~9 GB on 4070), or `0` |
 | `MAX_LEN` | `131072` | KV cache capacity (`start_windows.bat` defaults to `16384` for 12 GB GPUs) |
 
+> **BF16 KV Cache (Upstream):** To reproduce the technical report's full gameplay performance, set `KV_CACHE_DTYPE=bf16` (e.g. `KV_CACHE_DTYPE=bf16 bash start.sh --idle-reset-secs 3600`). Compared with FP8 KV cache, BF16 slightly improves gameplay performance at the cost of higher VRAM and latency (typically requiring a high-VRAM GPU).
+
 ---
 
 ## Documentation

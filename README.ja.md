@@ -146,6 +146,8 @@ $env:MODEL_API_URL="http://127.0.0.1:8000/v1/chat/completions"
 | `EMBED_TOKENS_CPU` | `auto` | `auto`（VRAM `< 10 GB` で CPU オフロード）、`1`（4070 で約 9 GB 動作）、`0` |
 | `MAX_LEN` | `131072` | KV キャッシュ容量（`start_windows.bat` では 12 GB 向けに `16384` を既定設定） |
 
+> **BF16 KV キャッシュ（上流補足）:** 技術報告書の完全なゲームプレイ性能を再現したい場合は `KV_CACHE_DTYPE=bf16`（例: `KV_CACHE_DTYPE=bf16 bash start.sh --idle-reset-secs 3600`）を設定してください。FP8 KV キャッシュと比べて若干精度が向上しますが、VRAM 消費と推論時間が増加するため大容量 GPU が推奨されます。
+
 ---
 
 ## ドキュメント

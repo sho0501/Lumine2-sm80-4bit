@@ -100,6 +100,8 @@ MODEL_PATH=~/models/Lumine2-EN-W4A16 KV_CACHE_DTYPE=fp8 MAX_LEN=32768 bash start
 | `MAX_LEN` | `131072` | KV Cache 容量（token 数）；12–24 GB 显存建议设为 `32768` 或 `65536` |
 | `PREFILL_PROFILE` | `0` | 设为 `1` 可在 `_timing.prefill_profile` 输出 W4A16 Prefill 内部各阶段 CUDA 事件耗时 |
 
+> **BF16 KV Cache（上游说明）：** 如需复现技术报告中的完整表现，可在启动 Server 前设置 `KV_CACHE_DTYPE=bf16`（例如 `KV_CACHE_DTYPE=bf16 bash start.sh --idle-reset-secs 3600`）。相比 FP8 KV 缓存，BF16 KV 缓存可略微提升游戏表现，但会占用更多显存并增加推理耗时，通常需要在专业级显卡上使用。
+
 ---
 
 ## 相关文档
