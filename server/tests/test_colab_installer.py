@@ -137,6 +137,17 @@ class TestColabInstaller(unittest.TestCase):
             )
             self.assertEqual(MOD.find_cached_wheel(root, "flash_attn", env_info), flat_ok)
 
+    def test_get_pinned_prebuilt_wheel(self):
+        cc = MOD.get_pinned_prebuilt_wheel("causal_conv1d", "cp312", "cu12", "2.8", "TRUE")
+        fa = MOD.get_pinned_prebuilt_wheel("flash_attn", "cp312", "cu12", "2.8", "TRUE")
+        self.assertIsNotNone(cc)
+        self.assertIsNotNone(fa)
+        assert cc is not None and fa is not None
+        self.assertIn("cu12torch2.8cxx11abiTRUE-cp312-cp312-linux_x86_64.whl", cc["name"])
+        self.assertIn("cu12torch2.8cxx11abiTRUE-cp312-cp312-linux_x86_64.whl", fa["name"])
+        self.assertIsNone(MOD.get_pinned_prebuilt_wheel("flash_attn", "cp313", "cu12", "2.8", "TRUE"))
+        self.assertIsNone(MOD.get_pinned_prebuilt_wheel("flash_attn", "cp312", "cu13", "2.8", "TRUE"))
+
 
 if __name__ == "__main__":
     unittest.main()
