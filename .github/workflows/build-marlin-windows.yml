@@ -42,7 +42,7 @@ jobs:
         uses: Jimver/cuda-toolkit@v0.2.36
         with:
           cuda: "12.8.1"
-          sub-packages: '["nvcc", "cudart", "cccl"]'
+          sub-packages: '["nvcc", "cudart"]'
           method: "network"
 
       - name: Build lumine2_marlin_win64.dll
