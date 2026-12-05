@@ -75,7 +75,7 @@ def build_library(output: Path, arches: list[str], nvcc: str | None = None) -> P
         "-o", str(output),
     ]
     if sys.platform == "win32":
-        cmd.extend(["-Xcompiler", "/O2,/MD"])
+        cmd.extend(["-allow-unsupported-compiler", "-Xcompiler", "/O2,/MD"])
     else:
         cmd.extend(["-Xcompiler", "-fPIC,-O3"])
 
