@@ -164,6 +164,16 @@ Key names follow `FORMAT_MAPPING` in `lumine2_client/model/action_protocol.py` a
       <td valign="top" style="overflow-wrap: anywhere;"><code>1</code></td>
     </tr>
     <tr>
+      <td valign="top" style="overflow-wrap: anywhere;"><code>--crop-window</code></td>
+      <td valign="top" style="overflow-wrap: anywhere;">Crop captured monitor frames to the target window's client area (<code>GetClientRect</code> + <code>ClientToScreen</code>) before resizing to 720p; pairs best with <code>--process-name</code></td>
+      <td valign="top" style="overflow-wrap: anywhere;">Off (full display)</td>
+    </tr>
+    <tr>
+      <td valign="top" style="overflow-wrap: anywhere;"><code>--time-scale</code></td>
+      <td valign="top" style="overflow-wrap: anywhere;">Multiplier for each 33&nbsp;ms action slice duration (e.g. <code>1.5</code>–<code>2.0</code> when server inference exceeds 200&nbsp;ms)</td>
+      <td valign="top" style="overflow-wrap: anywhere;"><code>1.0</code></td>
+    </tr>
+    <tr>
       <td valign="top" style="overflow-wrap: anywhere;"><code>--max-steps</code></td>
       <td valign="top" style="overflow-wrap: anywhere;">Maximum inference steps; 0 runs continuously</td>
       <td valign="top" style="overflow-wrap: anywhere;"><code>0</code></td>
@@ -181,7 +191,7 @@ Key names follow `FORMAT_MAPPING` in `lumine2_client/model/action_protocol.py` a
   </tbody>
 </table>
 
-Capture covers an entire display, not a single window. With multiple displays, use `--monitor-index` to select the one containing the game. Windows determines the numbering; display 1 is usually the primary display.
+By default, capture covers an entire display. When the game runs in a smaller window on the desktop, pass `--crop-window` (ideally with `--process-name`) to send only the game's client drawing area resized to 720p. With multiple displays, use `--monitor-index` to select the one containing the game. Windows determines the numbering; display 1 is usually the primary display.
 
 <a id="modes"></a>
 

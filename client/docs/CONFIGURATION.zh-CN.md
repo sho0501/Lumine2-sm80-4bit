@@ -164,6 +164,16 @@
       <td valign="top" style="overflow-wrap: anywhere;"><code>1</code></td>
     </tr>
     <tr>
+      <td valign="top" style="overflow-wrap: anywhere;"><code>--crop-window</code></td>
+      <td valign="top" style="overflow-wrap: anywhere;">从显示器截图中按目标窗口客户区（<code>GetClientRect</code> + <code>ClientToScreen</code>）裁剪后再缩放到 720p；建议配合 <code>--process-name</code> 使用</td>
+      <td valign="top" style="overflow-wrap: anywhere;">关闭（截取整块显示器）</td>
+    </tr>
+    <tr>
+      <td valign="top" style="overflow-wrap: anywhere;"><code>--time-scale</code></td>
+      <td valign="top" style="overflow-wrap: anywhere;">每个 33&nbsp;ms 动作分片持续时间的倍率（推理耗时超过 200&nbsp;ms 时可调大，如 <code>1.5</code>–<code>2.0</code>）</td>
+      <td valign="top" style="overflow-wrap: anywhere;"><code>1.0</code></td>
+    </tr>
+    <tr>
       <td valign="top" style="overflow-wrap: anywhere;"><code>--max-steps</code></td>
       <td valign="top" style="overflow-wrap: anywhere;">最多推理次数，<code>0</code> 表示持续运行</td>
       <td valign="top" style="overflow-wrap: anywhere;"><code>0</code></td>
@@ -181,7 +191,7 @@
   </tbody>
 </table>
 
-截图截的是整块显示器，不是单个窗口；多块屏幕时用 `--monitor-index` 选游戏所在的那块（编号顺序由 Windows 决定，通常 1 是主显示器）。
+默认截取整块显示器。若游戏以较小窗口运行，可传入 `--crop-window`（建议同时指定 `--process-name`），仅裁剪游戏客户区并缩放到 720p 发送给服务端。多块屏幕时用 `--monitor-index` 选游戏所在的那块（编号顺序由 Windows 决定，通常 1 是主显示器）。
 
 <a id="modes"></a>
 

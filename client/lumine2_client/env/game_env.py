@@ -18,6 +18,11 @@ from gymnasium import spaces
 import numpy as np
 
 from lumine2_client.env import windows_input as inputs
+from lumine2_client.env.window_crop import (
+    crop_frame_to_rect,
+    enable_dpi_awareness,
+    get_window_client_crop_rect,
+)
 
 
 MOUSE_BUTTON_MAPPING = {"LMB": "left", "MMB": "middle", "RMB": "right"}
@@ -98,13 +103,20 @@ class ActionTimer:
 
 class GeneralGameEnv(gym.Env):
     def __init__(self, obs_fps=5, action_fps=30, monitor_index=1,
-                 *, stop_event=None, process_name=None):
+                 *, stop_event=None, process_name=None,
+                 crop_window=False, time_scale=1.0):
         super().__init__()
         if obs_fps <= 0 or action_fps < obs_fps:
             raise ValueError("Expected action_fps >= obs_fps > 0")
+        if not (math.isfinite(time_scale) and time_scale > 0):
+            raise ValueError("Expected finite time_scale > 0")
         self.obs_fps = obs_fps
         self.action_fps = action_fps
-        self.action_duration = 1 / action_fps
+        self.time_scale = float(time_scale)
+        self.action_duration = (1 / action_fps) * self.time_scale
+        self.crop_window = bool(crop_window)
+        self._last_crop_rect = None
+        self._crop_warned = False
         self.max_frame_age_seconds = MAX_FRAME_AGE_SECONDS
         self._executing_realtime = False
         self._focus_wait_seconds = 0.0
@@ -125,6 +137,8 @@ class GeneralGameEnv(gym.Env):
         self.game_hwnd = None
         self.game_pid = None
         self.process_name = process_name
+        if self.crop_window:
+            enable_dpi_awareness()
         try:
             self._init_capture()
         except BaseException:
@@ -178,6 +192,40 @@ class GeneralGameEnv(gym.Env):
         self.capture_closed.set()
 
 
+    def _crop_observation(self, frame, metadata):
+        if not self.crop_window or not self.game_hwnd:
+            return frame, metadata
+        try:
+            rect = get_window_client_crop_rect(
+                self.game_hwnd, frame.shape, monitor_index=self.monitor_index
+            )
+        except Exception as exc:
+            if not self._crop_warned:
+                self._crop_warned = True
+                print(f"Window crop failed ({exc}); using full monitor frame.", flush=True)
+            return frame, metadata
+        if rect is None:
+            if not self._crop_warned:
+                self._crop_warned = True
+                print(
+                    f"Window client area is unavailable on monitor {self.monitor_index} "
+                    "(minimized or on another display); using full monitor frame.",
+                    flush=True,
+                )
+            return frame, metadata
+        self._crop_warned = False
+        if rect != self._last_crop_rect:
+            self._last_crop_rect = rect
+            x0, y0, x1, y1 = rect
+            print(
+                f"Window crop rect: ({x0}, {y0})-({x1}, {y1}) "
+                f"({x1 - x0}x{y1 - y0} -> 1280x720)",
+                flush=True,
+            )
+        cropped = crop_frame_to_rect(frame, rect)
+        metadata["observation_crop_rect"] = list(rect)
+        return cropped, metadata
+
     def _get_obs(self):
         return self._read_observation()[0]
 
@@ -194,6 +242,8 @@ class GeneralGameEnv(gym.Env):
             if self.capture_closed.is_set():
                 raise RuntimeError("Screen capture closed")
             stale_age = None
+            raw_frame = None
+            metadata = None
             with self.frame_lock:
                 if (self.frame_buffer is not None and
                         (after_frame_id is None or self.frame_num > after_frame_id) and
@@ -207,11 +257,14 @@ class GeneralGameEnv(gym.Env):
                     if check_age and age > self.max_frame_age_seconds:
                         stale_age = age
                     else:
-                        return self.frame_buffer.copy(), {
+                        raw_frame = self.frame_buffer.copy()
+                        metadata = {
                             "observation_captured_at_unix": self.frame_captured_at_unix,
                             "observation_frame_id": self.frame_num,
                             "observation_age_ms": age * 1000,
                         }
+            if raw_frame is not None:
+                return self._crop_observation(raw_frame, metadata)
             if stale_age is not None and not stale_reported:
                 stale_reported = True
                 if on_stale is not None:
@@ -295,7 +348,15 @@ class GeneralGameEnv(gym.Env):
             raise RuntimeError(f"No visible window for running game process {self.process_name!r}")
         if len({pid for pid, _ in windows}) > 1:
             raise RuntimeError(f"Multiple games match {self.process_name!r}; keep only one instance open")
-        self.game_pid, self.game_hwnd = windows[0]
+
+        def _client_area(entry):
+            try:
+                l, t, r, b = win32gui.GetClientRect(entry[1])
+                return max(0, r - l) * max(0, b - t)
+            except Exception:
+                return 0
+
+        self.game_pid, self.game_hwnd = max(windows, key=_client_area) if len(windows) > 1 else windows[0]
         print(f"Attached to {self.process_name} (PID {self.game_pid})", flush=True)
 
     def refocus_game_window(self):

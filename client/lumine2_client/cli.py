@@ -2,6 +2,7 @@
 
 import argparse
 from datetime import datetime
+import math
 from pathlib import Path
 
 from lumine2_client.config import CONFIG_PATH, apply_config
@@ -24,6 +25,13 @@ def parse_args(argv=None):
     parser.add_argument("--start-delay", type=float, default=5,
                         help="Seconds before focusing/controlling the game (default: %(default)s)")
     parser.add_argument("--monitor-index", type=int, default=1)
+    parser.add_argument("--crop-window", action="store_true",
+                        help="Crop captured monitor frames to the target window's client area "
+                             "(GetClientRect + ClientToScreen) before resizing to 720p; "
+                             "omit to capture the full monitor")
+    parser.add_argument("--time-scale", type=float, default=1.0,
+                        help="Multiplier for each 33ms action slice duration (default: %(default)s; "
+                             "increase e.g. 1.5-2.0 when inference exceeds 200ms)")
     parser.add_argument("--max-steps", type=int, default=0, help="0 runs until Ctrl+F12")
     parser.add_argument("--execution-data-path", type=Path)
     parser.add_argument("--config", type=Path,
@@ -39,6 +47,8 @@ def parse_args(argv=None):
         parser.error("--start-delay must be finite and >= 0")
     if args.monitor_index < 1 or args.max_steps < 0:
         parser.error("--monitor-index must be >= 1 and --max-steps must be >= 0")
+    if not (math.isfinite(args.time_scale) and args.time_scale > 0):
+        parser.error("--time-scale must be finite and > 0")
     return args
 
 
@@ -115,6 +125,15 @@ def run_evaluation(run_loop, argv=None):
     apply_config(args, games)
     print(f"Instruction: {args.instruction}", flush=True)
     print(f"Keys released at batch handoff: {', '.join(sorted(args.handoff_release_keys)) or '(none)'}", flush=True)
+    if args.crop_window:
+        if args.process_name:
+            print(f"Window crop: enabled (client area of {args.process_name} -> 1280x720)", flush=True)
+        else:
+            print("Window crop: enabled (client area of active game window -> 1280x720; "
+                  "pass --process-name to target a specific process)", flush=True)
+    if args.time_scale != 1.0:
+        slice_ms = (1000.0 / ACTION_FPS) * args.time_scale
+        print(f"Action time scale: {args.time_scale:g}x ({slice_ms:.2f} ms/slice)", flush=True)
     from lumine2_client.env.game_env import GeneralGameEnv
     from lumine2_client.model.client import make_model_client
     save_path = args.execution_data_path or Path(
@@ -139,7 +158,9 @@ def run_evaluation(run_loop, argv=None):
             stop.wait(args.start_delay)
             game = GeneralGameEnv(obs_fps=OBS_FPS, action_fps=ACTION_FPS,
                                   monitor_index=args.monitor_index, stop_event=stop.event,
-                                  process_name=args.process_name)
+                                  process_name=args.process_name,
+                                  crop_window=args.crop_window,
+                                  time_scale=args.time_scale)
             try:
                 with save_path.open("a", encoding="utf-8") as fout:
                     run_loop(game, model, args, fout, system_prompt=system_prompt)
