@@ -39,6 +39,10 @@ except ImportError:  # pragma: no cover - fallback before packaging is installed
 
 CAUSAL_CONV1D_REPO = "Dao-AILab/causal-conv1d"
 FLASH_ATTN_REPO = "Dao-AILab/flash-attention"
+SGL_KERNEL_TORCH28_CU128_WHL_URL = (
+    "https://github.com/sgl-project/whl/releases/download/v0.3.14.post1/"
+    "sgl_kernel-0.3.14.post1+cu128-cp310-abi3-manylinux2014_x86_64.whl"
+)
 DEFAULT_WHEEL_CACHE = "/content/drive/MyDrive/lumine2/wheels"
 
 # Verified cp312 official release binaries that avoid GitHub API rate-limits
@@ -962,9 +966,9 @@ def main(argv: list[str] | None = None) -> int:
                     _log(f"[marlin] Warning: failed to install libnuma1 ({exc}); install manually with `apt-get install -y libnuma1`.")
             else:
                 _log("[marlin] Warning: libnuma.so.1 not found; if sgl_kernel fails to import, install `libnuma1` (apt-get install -y libnuma1).")
-        _log("[marlin] Installing prebuilt sgl-kernel==0.3.18.post1 (--no-deps) for native CUDA Marlin W4A16 ...")
+        _log("[marlin] Installing prebuilt sgl-kernel==0.3.14.post1+cu128 (--no-deps) for torch 2.8 CUDA Marlin W4A16 ...")
         try:
-            uv_pip_install(["--no-deps", "sgl-kernel==0.3.18.post1"], python_bin=python_bin)
+            uv_pip_install(["--no-deps", SGL_KERNEL_TORCH28_CU128_WHL_URL], python_bin=python_bin)
         except Exception as exc:
             _log(f"[marlin] Warning: sgl-kernel install failed ({exc}); falling back to Triton W4A16 backend.")
 
