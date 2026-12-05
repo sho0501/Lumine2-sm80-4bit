@@ -189,10 +189,12 @@ SETTINGS: tuple[Setting, ...] = (
        "auto 在总显存小于 10 GB（如 8 GB GPU）时自动启用 CPU 卸载，在 >= 10 GB 显存 GPU（RTX 4070 / L4 / A100）上保留在 GPU 并启用 CUDA 图；1/0 可强制开启或关闭（CPU 卸载会自动禁用 CUDA 图）。",
        advanced=True, choices=("auto", "0", "1", "false", "true", "off", "on", "no", "yes")),
     _s("VIT_WEIGHT_DTYPE", "str", "auto", HARDWARE,
-       "ViT linear weights when loading 8-bit ViT checkpoints: auto unpacks to BF16 (cuBLAS) on >= 14 GB GPUs "
-       "and keeps INT8 W8A16 on <= 12 GB GPUs; bf16 or w8a16 forces the mode.",
-       "加载 8-bit ViT 检查点时视觉线性层的权重格式：auto 在 >= 14 GB 显存 GPU 上自动解压为 BF16（cuBLAS）并在 <= 12 GB GPU 上保留 INT8 W8A16；bf16 或 w8a16 可强制指定。",
-       advanced=True, choices=("auto", "bf16", "w8a16")),
+       "ViT linear weights when loading 8-bit ViT checkpoints: auto uses hardware FP8 (torch._scaled_mm) on SM89+ "
+       "(L4 / RTX 4090 / H100 / 5090), BF16 (cuBLAS) on non-FP8 >= 14 GB GPUs, and INT8 W8A16 on <= 12 GB GPUs; "
+       "fp8, bf16, or w8a16 forces the mode.",
+       "加载 8-bit ViT 检查点时视觉线性层的权重格式：auto 在 SM89+ GPU（L4 / RTX 4090 / H100 / 5090）上自动使用硬件 FP8（torch._scaled_mm），"
+       "在不支持 FP8 的 >= 14 GB 显存 GPU 上解压为 BF16（cuBLAS），在 <= 12 GB GPU 上保留 INT8 W8A16；fp8、bf16 或 w8a16 可强制指定。",
+       advanced=True, choices=("auto", "fp8", "bf16", "w8a16")),
     _s("ATTENTION_BACKEND", "str", None, HARDWARE,
        "Prefill attention: fa3 (Hopper) or fa2. Default: fa3 on SM90, fa2 elsewhere.",
        "预填充注意力后端，可选 fa3（Hopper）或 fa2。默认在 SM90 上使用 fa3，在其他 GPU 上使用 fa2。"),
@@ -243,6 +245,9 @@ SETTINGS: tuple[Setting, ...] = (
     _s("VISION_CACHE_AUDIT", "bool", "0", DEBUG,
        "Check every VISION_FEATURE_CACHE hit against an uncached ViT pass.",
        "每次 VISION_FEATURE_CACHE 命中时，重新运行一次不使用缓存的 ViT 计算以核对结果。", advanced=True),
+    _s("PREFILL_PROFILE", "bool", "0", DEBUG,
+       "Record per-stage CUDA event timings inside W4A16 prefill.",
+       "记录 W4A16 预填充内部各阶段的 CUDA 事件耗时。", advanced=True),
 )
 
 BY_NAME: dict[str, Setting] = {s.name: s for s in SETTINGS}

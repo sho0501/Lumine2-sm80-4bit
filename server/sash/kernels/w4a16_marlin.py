@@ -731,19 +731,36 @@ def resolve_embed_tokens_cpu(
 VIT_BF16_AUTO_VRAM_BYTES = 14_000_000_000
 
 
+def _hw_supports_fp8() -> bool:
+    if not torch.cuda.is_available():
+        return False
+    try:
+        from sash.kernels.arch_profile import get_arch_profile
+        return bool(get_arch_profile().supports_fp8)
+    except Exception:
+        cap = torch.cuda.get_device_capability(torch.cuda.current_device())
+        return cap >= (8, 9)
+
+
 def resolve_vit_weight_dtype(
     requested: str | None = None,
     *,
     total_vram_bytes: int | None = None,
+    supports_fp8: bool | None = None,
     environ=None,
 ) -> str:
-    """Resolve effective ViT linear weight mode ('bf16' or 'w8a16') for 8-bit ViT checkpoints."""
+    """Resolve effective ViT linear weight mode ('fp8', 'bf16', or 'w8a16') for 8-bit ViT checkpoints."""
     req = config.get_str("VIT_WEIGHT_DTYPE", environ=environ) if requested is None else str(requested)
     val = ("auto" if req is None else str(req)).strip().lower()
     if val in ("bf16", "w8a16"):
         return val
+    fp8_ok = _hw_supports_fp8() if supports_fp8 is None else bool(supports_fp8)
+    if val == "fp8":
+        return "fp8" if fp8_ok else "bf16"
     if val != "auto":
-        raise ValueError(f"VIT_WEIGHT_DTYPE={req!r}; use one of auto, bf16, w8a16")
+        raise ValueError(f"VIT_WEIGHT_DTYPE={req!r}; use one of auto, fp8, bf16, w8a16")
+    if fp8_ok:
+        return "fp8"
     if total_vram_bytes is None:
         if not torch.cuda.is_available():
             return "w8a16"

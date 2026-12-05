@@ -612,40 +612,73 @@ def _load_weights_w4a16(path, sd):
         w.vit.patch_b = sd[vp + "patch_embed.proj.bias"].to(DTYPE).to(DEVICE)
         w.vit.pos_emb = sd[vp + "pos_embed.weight"].to(DTYPE).to(DEVICE)
         vit_dtype = resolve_vit_weight_dtype()
+
+        def _vit_bf16_weight(prefix):
+            if f"{prefix}.weight_int8" in sd:
+                return dequantize_int8_weight(
+                    sd[f"{prefix}.weight_int8"].to(DEVICE),
+                    sd[f"{prefix}.weight_scale"].to(DTYPE).to(DEVICE),
+                    dtype=DTYPE,
+                ).contiguous()
+            return t(f"{prefix}.weight")
+
         def _vit_lin(prefix, bias=None):
             if f"{prefix}.weight_int8" in sd:
                 if vit_dtype == "bf16":
-                    w_bf16 = dequantize_int8_weight(
-                        sd[f"{prefix}.weight_int8"].to(DEVICE),
-                        sd[f"{prefix}.weight_scale"].to(DTYPE).to(DEVICE),
-                        dtype=DTYPE,
-                    ).contiguous()
-                    return BF16Linear(w_bf16, bias=bias)
+                    return BF16Linear(_vit_bf16_weight(prefix), bias=bias)
                 return W8A16Linear.from_safetensors(sd, prefix, DEVICE, bias=bias)
             return BF16Linear(t(f"{prefix}.weight"), bias=bias)
 
         w.vit.blocks = []
-        for i in range(w.vit.depth):
-            bp = vp + f"blocks.{i}."; vb = W()
-            vb.n1w = t(bp + "norm1.weight"); vb.n1b = t(bp + "norm1.bias")
-            vb.n2w = t(bp + "norm2.weight"); vb.n2b = t(bp + "norm2.bias")
-            vb.qkv_b = t(bp + "attn.qkv.bias")
-            vb.qkv_lin = _vit_lin(bp + "attn.qkv", bias=None)
-            vb.proj_lin = _vit_lin(bp + "attn.proj", bias=t(bp + "attn.proj.bias"))
-            vb.fc1_lin = _vit_lin(bp + "mlp.linear_fc1", bias=t(bp + "mlp.linear_fc1.bias"))
-            vb.fc2_lin = _vit_lin(bp + "mlp.linear_fc2", bias=t(bp + "mlp.linear_fc2.bias"))
-            w.vit.blocks.append(vb)
-        mp2 = vp + "merger."
-        w.vit.mn_w = t(mp2 + "norm.weight"); w.vit.mn_b = t(mp2 + "norm.bias")
-        w.vit.mfc1_lin = _vit_lin(mp2 + "linear_fc1", bias=t(mp2 + "linear_fc1.bias"))
-        w.vit.mfc2_lin = _vit_lin(mp2 + "linear_fc2", bias=t(mp2 + "linear_fc2.bias"))
+        if vit_dtype == "fp8":
+            # SM89+ hardware FP8 (torch._scaled_mm) cuts ViT latency without changing 720p resolution.
+            w.vit.weight_quant = "fp8"
+            qt = fp8_quant_w_tensor
+            for i in range(w.vit.depth):
+                bp = vp + f"blocks.{i}."; vb = W()
+                vb.n1w = t(bp + "norm1.weight"); vb.n1b = t(bp + "norm1.bias")
+                vb.n2w = t(bp + "norm2.weight"); vb.n2b = t(bp + "norm2.bias")
+                vb.qkv_fp8, vb.qkv_s = qt(_vit_bf16_weight(bp + "attn.qkv")); vb.qkv_b = t(bp + "attn.qkv.bias")
+                vb.proj_fp8, vb.proj_s = qt(_vit_bf16_weight(bp + "attn.proj")); vb.proj_b = t(bp + "attn.proj.bias")
+                vb.fc1_fp8, vb.fc1_s = qt(_vit_bf16_weight(bp + "mlp.linear_fc1")); vb.fc1_b = t(bp + "mlp.linear_fc1.bias")
+                vb.fc2_fp8, vb.fc2_s = qt(_vit_bf16_weight(bp + "mlp.linear_fc2")); vb.fc2_b = t(bp + "mlp.linear_fc2.bias")
+                pad_k = ((vb.fc2_fp8.shape[1] + 127) // 128) * 128
+                if pad_k > vb.fc2_fp8.shape[1]:
+                    vb.fc2_fp8 = F.pad(vb.fc2_fp8, (0, pad_k - vb.fc2_fp8.shape[1])).contiguous()
+                w.vit.blocks.append(vb)
+            mp2 = vp + "merger."
+            w.vit.mn_w = t(mp2 + "norm.weight"); w.vit.mn_b = t(mp2 + "norm.bias")
+            w.vit.mfc1_fp8, w.vit.mfc1_s = qt(_vit_bf16_weight(mp2 + "linear_fc1")); w.vit.mfc1_b = t(mp2 + "linear_fc1.bias")
+            w.vit.mfc2_fp8, w.vit.mfc2_s = qt(_vit_bf16_weight(mp2 + "linear_fc2")); w.vit.mfc2_b = t(mp2 + "linear_fc2.bias")
+        else:
+            for i in range(w.vit.depth):
+                bp = vp + f"blocks.{i}."; vb = W()
+                vb.n1w = t(bp + "norm1.weight"); vb.n1b = t(bp + "norm1.bias")
+                vb.n2w = t(bp + "norm2.weight"); vb.n2b = t(bp + "norm2.bias")
+                vb.qkv_b = t(bp + "attn.qkv.bias")
+                vb.qkv_lin = _vit_lin(bp + "attn.qkv", bias=None)
+                vb.proj_lin = _vit_lin(bp + "attn.proj", bias=t(bp + "attn.proj.bias"))
+                vb.fc1_lin = _vit_lin(bp + "mlp.linear_fc1", bias=t(bp + "mlp.linear_fc1.bias"))
+                vb.fc2_lin = _vit_lin(bp + "mlp.linear_fc2", bias=t(bp + "mlp.linear_fc2.bias"))
+                w.vit.blocks.append(vb)
+            mp2 = vp + "merger."
+            w.vit.mn_w = t(mp2 + "norm.weight"); w.vit.mn_b = t(mp2 + "norm.bias")
+            w.vit.mfc1_lin = _vit_lin(mp2 + "linear_fc1", bias=t(mp2 + "linear_fc1.bias"))
+            w.vit.mfc2_lin = _vit_lin(mp2 + "linear_fc2", bias=t(mp2 + "linear_fc2.bias"))
     else:
         w.vit = None
 
     backend_used = w.layers[0].gateup_w4.backend if w.layers else "none"
     marlin_kind = getattr(w.layers[0].gateup_w4, "_marlin_kind", None) if w.layers else None
     backend_desc = f"{backend_used}({marlin_kind})" if marlin_kind else backend_used
-    vit_q = w.vit.blocks[0].qkv_lin.backend if (w.vit and w.vit.blocks) else "none"
+    if w.vit and w.vit.blocks:
+        vit_q = (
+            "fp8"
+            if getattr(w.vit, "weight_quant", None) == "fp8"
+            else w.vit.blocks[0].qkv_lin.backend
+        )
+    else:
+        vit_q = "none"
     print(
         f"[load_weights] W4A16 checkpoint loaded (group_size={group_size}, backend={backend_desc}, "
         f"vit={vit_q}, embed_dev={w.embed.device.type})",
@@ -961,8 +994,35 @@ def _rms_norm_gated_bf16(out: torch.Tensor, z: torch.Tensor, w: torch.Tensor, ep
     return normed * F.silu(z.float()).to(DTYPE)
 
 
+def _prof_event(ex):
+    pool = ex._prefill_prof_pool
+    idx = ex._prefill_prof_idx
+    if idx >= len(pool):
+        pool.append(torch.cuda.Event(enable_timing=True))
+    ev = pool[idx]
+    ex._prefill_prof_idx = idx + 1
+    return ev
+
+
+def _prof_begin(ex):
+    if getattr(ex, "_prefill_prof_records", None) is None:
+        return None
+    ev = _prof_event(ex)
+    ev.record()
+    return ev
+
+
+def _prof_end(ex, name: str, ev0) -> None:
+    if ev0 is None:
+        return
+    ev1 = _prof_event(ex)
+    ev1.record()
+    ex._prefill_prof_records.append((name, ev0, ev1))
+
+
 def attn_prefill_w4a16(h, lw, ex, i, rope_cos, rope_sin, kv_start):
     B, T, _ = h.shape
+    ev = _prof_begin(ex)
     qkv = lw.qkv_w4(h)
     v = qkv[..., (LOCAL_Q_HEADS * 2 + LOCAL_KV_HEADS) * HEAD_DIM:].view(B, T, LOCAL_KV_HEADS, HEAD_DIM)
     ROT_HALF = ROT_DIMS // 2
@@ -971,23 +1031,33 @@ def attn_prefill_w4a16(h, lw, ex, i, rope_cos, rope_sin, kv_start):
         rope_cos[:, :ROT_HALF], rope_sin[:, :ROT_HALF],
         Q_HEADS=LOCAL_Q_HEADS, KV_HEADS=LOCAL_KV_HEADS, HEAD_DIM=HEAD_DIM, ROT_HALF=ROT_HALF,
     )
+    _prof_end(ex, "attn_proj_ms", ev)
+    ev = _prof_begin(ex)
     out = ex.kv_backend.prefill_attn(
         ex, i, q.view(B, T, LOCAL_Q_HEADS, HEAD_DIM), k.view(B, T, LOCAL_KV_HEADS, HEAD_DIM), v, kv_start
     )
+    _prof_end(ex, "attn_fa_ms", ev)
+    ev = _prof_begin(ex)
     gate_out = fused_sigmoid_mul_bf16(out.reshape(B, T, -1), gate.view(B, T, -1))
-    return lw.o_w4(gate_out)
+    res = lw.o_w4(gate_out)
+    _prof_end(ex, "attn_proj_ms", ev)
+    return res
 
 
 def dn_prefill_w4a16(h, lw, ex, i):
     B, T, _ = h.shape
     qk_inner = LOCAL_DN_KEY_HEADS * DN_DIM
     v_inner = LOCAL_DN_VAL_HEADS * DN_DIM
+    ev = _prof_begin(ex)
     qkvz = lw.in_qkvz_w4(h)
     ba = F.linear(h, lw.in_ba_bf16)
     iqkv, iz, ib = lw.in_split
     qkv, z = qkvz.split([iqkv, iz], dim=-1)
     b, a = ba.split([ib, ib], dim=-1)
+    _prof_end(ex, "gdn_proj_ms", ev)
+
     conv, rec_in, *_ = ex.dn[i]
+    ev = _prof_begin(ex)
     qkv_t = qkv.transpose(1, 2)
     qkv_conv = causal_conv1d_fn(qkv_t, lw.conv_w, bias=None, activation="silu",
                                 initial_states=conv).transpose(1, 2)
@@ -996,6 +1066,9 @@ def dn_prefill_w4a16(h, lw, ex, i):
         conv.copy_(qkv_t[:, :, -keep:])
     else:
         conv.copy_(torch.cat([conv[:, :, T:], qkv_t], dim=-1))
+    _prof_end(ex, "gdn_conv_ms", ev)
+
+    ev = _prof_begin(ex)
     q_raw, k_raw, v_raw = qkv_conv.split([qk_inner, qk_inner, v_inner], dim=-1)
     v = v_raw.view(B, T, LOCAL_DN_VAL_HEADS, DN_DIM)
     ratio = LOCAL_DN_VAL_HEADS // LOCAL_DN_KEY_HEADS
@@ -1008,34 +1081,58 @@ def dn_prefill_w4a16(h, lw, ex, i):
         k_raw.reshape(B, T, LOCAL_DN_KEY_HEADS, DN_DIM),
         b, a, lw.A_log, lw.dt, ratio=ratio,
     )
+    _prof_end(ex, "gdn_prep_ms", ev)
+
+    ev = _prof_begin(ex)
     out, state = chunk_gated_delta_rule(q, k, v, g=g, beta=beta,
                                         use_qk_l2norm_in_kernel=False,
                                         output_final_state=True, initial_state=rec_in)
     rec_in.copy_(state)
+    _prof_end(ex, "gdn_chunk_ms", ev)
+
+    ev = _prof_begin(ex)
     z4d = z.view(B, T, LOCAL_DN_VAL_HEADS, DN_DIM)
     gated = _rms_norm_gated_bf16(
         out.reshape(B * T, LOCAL_DN_VAL_HEADS, DN_DIM),
         z4d.reshape(B * T, LOCAL_DN_VAL_HEADS, DN_DIM),
         lw.normw,
     )
-    return lw.out_w4(gated.view(B, T, v_inner))
+    _prof_end(ex, "gdn_norm_ms", ev)
+
+    ev = _prof_begin(ex)
+    res = lw.out_w4(gated.view(B, T, v_inner))
+    _prof_end(ex, "gdn_out_ms", ev)
+    return res
 
 
 def _prefill_layers_w4a16(x, ex, rope_cos, rope_sin, kv_start):
     prev_down = None
     for i, lw in enumerate(ex.w.layers):
+        ev = _prof_begin(ex)
         if prev_down is None:
             h = gemma_rms_norm(x, lw.norm1)
         else:
             h = fused_add_gemma_rms_norm(x, prev_down, lw.norm1)
+        _prof_end(ex, "norm_ms", ev)
         h_res = (attn_prefill_w4a16(h, lw, ex, i, rope_cos, rope_sin, kv_start)
                  if i in ATTN_LAYERS else dn_prefill_w4a16(h, lw, ex, i))
+        ev = _prof_begin(ex)
         h2 = fused_add_gemma_rms_norm(x, h_res, lw.norm2)
-        gate, up = lw.gateup_w4(h2).chunk(2, dim=-1)
+        _prof_end(ex, "norm_ms", ev)
+        ev = _prof_begin(ex)
+        gu = lw.gateup_w4(h2)
+        _prof_end(ex, "mlp_gateup_ms", ev)
+        ev = _prof_begin(ex)
+        gate, up = gu.chunk(2, dim=-1)
         act = fused_silu_mul_bf16(gate, up)
+        _prof_end(ex, "mlp_act_ms", ev)
+        ev = _prof_begin(ex)
         prev_down = lw.down_w4(act)
+        _prof_end(ex, "mlp_down_ms", ev)
     if prev_down is not None:
+        ev = _prof_begin(ex)
         x.add_(prev_down)
+        _prof_end(ex, "norm_ms", ev)
     return x
 
 
@@ -1099,6 +1196,13 @@ def _populate_mtp_prefill_chunk(ex, e_tail, x_tail, rc_tail, rs_tail, max_tokens
     return M
 
 def _prefill(input_ids, ex, req, pixel_values=None, grid_thw=None):
+    if config.get_bool("PREFILL_PROFILE") and torch.cuda.is_available():
+        if not hasattr(ex, "_prefill_prof_pool"):
+            ex._prefill_prof_pool = []
+        ex._prefill_prof_records = []
+        ex._prefill_prof_idx = 0
+    else:
+        ex._prefill_prof_records = None
     T = input_ids.shape[1]
     x = embed_lookup(input_ids, ex.w.embed)
     vis_override = getattr(ex, "_next_prefill_vision_embeds", None)
@@ -1191,6 +1295,7 @@ def _prefill(input_ids, ex, req, pixel_values=None, grid_thw=None):
     else:
         req.rope_pos += T
 
+    ev_post = _prof_begin(ex)
     if e_tail is not None:
         _populate_mtp_prefill_chunk(
             ex, e_tail, x_last[:, -m_keep:, :], rc_last[-m_keep:], rs_last[-m_keep:], mtp_limit,
@@ -1198,6 +1303,7 @@ def _prefill(input_ids, ex, req, pixel_values=None, grid_thw=None):
 
     hidden_last = gemma_norm(x_last[:, -1:, :], ex.w.norm)   # [B, 1, HIDDEN]
     if skip_lm_head:
+        _prof_end(ex, "mtp_head_ms", ev_post)
         return hidden_last, None
     # Only compute lm_head for the last token — avoids [T, VOCAB] tensor at long context.
     tp_ctx = getattr(ex, "tp_ctx", None)
@@ -1208,12 +1314,18 @@ def _prefill(input_ids, ex, req, pixel_values=None, grid_thw=None):
             full = torch.empty((1, 1, VOCAB), dtype=DTYPE, device=hidden_last.device)
             full[..., :v_half].copy_(half)
             tp_ctx.gather_vocab_half_bf16(full, 1, v_half)
+            _prof_end(ex, "mtp_head_ms", ev_post)
             return hidden_last, full
         tp_ctx.gather_vocab_half_bf16(half, 1, v_half)
+        _prof_end(ex, "mtp_head_ms", ev_post)
         return hidden_last, None
     if getattr(ex.w, "weight_quant", "fp8") == "w4a16":
-        return hidden_last, _lm_head_linear(hidden_last, ex.w)
-    return hidden_last, fp8w_bf16a_gemm(hidden_last, ex.w.lm_fp8, ex.w.lm_s)  # [B, 1, VOCAB]
+        logits_out = _lm_head_linear(hidden_last, ex.w)
+        _prof_end(ex, "mtp_head_ms", ev_post)
+        return hidden_last, logits_out
+    logits_out = fp8w_bf16a_gemm(hidden_last, ex.w.lm_fp8, ex.w.lm_s)  # [B, 1, VOCAB]
+    _prof_end(ex, "mtp_head_ms", ev_post)
+    return hidden_last, logits_out
 
 # ── decode helpers ────────────────────────────────────────────────────────────
 def attn_decode(h, lw, ex, i, cos, sin):
@@ -1892,6 +2004,22 @@ class GraphExecutor:
         self._vit_ev0 = torch.cuda.Event(enable_timing=True)
         self._vit_ev1 = torch.cuda.Event(enable_timing=True)
         self._vit_ran = False
+        self._prefill_prof_pool = []
+        self._prefill_prof_records = None
+        self._prefill_prof_idx = 0
+
+    def collect_prefill_profile(self) -> dict[str, float] | None:
+        """Aggregate per-stage CUDA event elapsed times (call after device sync)."""
+        recs = getattr(self, "_prefill_prof_records", None)
+        if not recs:
+            return None
+        totals: dict[str, float] = {}
+        for name, ev0, ev1 in recs:
+            totals[name] = totals.get(name, 0.0) + float(ev0.elapsed_time(ev1))
+        self._prefill_prof_records = None
+        out = {k: round(v, 2) for k, v in totals.items()}
+        out["total_profiled_ms"] = round(sum(totals.values()), 2)
+        return out
 
     def set_action_only(self, enabled):
         if type(enabled) is not bool:

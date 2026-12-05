@@ -1180,6 +1180,11 @@ def _prefill_and_decode(
         else 0.0
     )
     llm_prefill_ms = max(0.0, prefill_ms - vit_ms)
+    prefill_profile = (
+        _executor.collect_prefill_profile()
+        if hasattr(_executor, "collect_prefill_profile")
+        else None
+    )
 
     if tokens and tokens[-1] in STOP_IDS:
         finish_reason = "stop"
@@ -1238,6 +1243,8 @@ def _prefill_and_decode(
         tail_unbacked    = _executor.tail_unbacked,
         net_mtp          = net_mtp,
     )
+    if prefill_profile:
+        timing["prefill_profile"] = prefill_profile
     if decoder_policy is not None:
         timing["decoder_policy"] = decoder_policy
     if guard_info is not None:
@@ -2395,6 +2402,7 @@ async def chat_completions(request: Request):
             "decode_steps": extras.get("decode_steps", 0),
             "accept_rate": extras.get("accept_rate", 0.0),
             "started_thinking": extras.get("started_thinking", False),
+            **({"prefill_profile": extras["prefill_profile"]} if extras.get("prefill_profile") else {}),
         },
     }
     if action_only and extras.get("decoder_policy") is not None:
@@ -2524,7 +2532,11 @@ async def health():
                 else None
             ),
             "vit_weight_dtype": (
-                _ex_w.vit.blocks[0].qkv_lin.backend
+                (
+                    "fp8"
+                    if getattr(_ex_w.vit, "weight_quant", None) == "fp8"
+                    else getattr(getattr(_ex_w.vit.blocks[0], "qkv_lin", None), "backend", "fp8")
+                )
                 if (getattr(_ex_w, "vit", None) is not None and getattr(_ex_w.vit, "blocks", None))
                 else None
             ),

@@ -248,17 +248,22 @@ class W4A16LinearTests(unittest.TestCase):
         config.apply_defaults(env)
         self.assertEqual(env["VIT_WEIGHT_DTYPE"], "auto")
 
-        self.assertEqual(resolve_vit_weight_dtype(total_vram_bytes=8 * 1024**3, environ=env), "w8a16")
-        self.assertEqual(resolve_vit_weight_dtype(total_vram_bytes=12 * 1024**3, environ=env), "w8a16")
-        self.assertEqual(resolve_vit_weight_dtype(total_vram_bytes=24 * 1024**3, environ=env), "bf16")
-        self.assertEqual(resolve_vit_weight_dtype(total_vram_bytes=40 * 1024**3, environ=env), "bf16")
+        # SM89+ (FP8 hardware Tensor Cores) prefers hardware FP8 under auto or fp8
+        self.assertEqual(resolve_vit_weight_dtype(total_vram_bytes=22 * 1024**3, supports_fp8=True, environ=env), "fp8")
+        self.assertEqual(resolve_vit_weight_dtype(total_vram_bytes=22 * 1024**3, supports_fp8=True, environ={"VIT_WEIGHT_DTYPE": "fp8"}), "fp8")
+        # Non-FP8 GPUs (SM80/SM86) fall back to BF16 (>=14 GB) or W8A16 (<14 GB)
+        self.assertEqual(resolve_vit_weight_dtype(total_vram_bytes=22 * 1024**3, supports_fp8=False, environ={"VIT_WEIGHT_DTYPE": "fp8"}), "bf16")
+        self.assertEqual(resolve_vit_weight_dtype(total_vram_bytes=8 * 1024**3, supports_fp8=False, environ=env), "w8a16")
+        self.assertEqual(resolve_vit_weight_dtype(total_vram_bytes=12 * 1024**3, supports_fp8=False, environ=env), "w8a16")
+        self.assertEqual(resolve_vit_weight_dtype(total_vram_bytes=24 * 1024**3, supports_fp8=False, environ=env), "bf16")
+        self.assertEqual(resolve_vit_weight_dtype(total_vram_bytes=40 * 1024**3, supports_fp8=False, environ=env), "bf16")
 
         self.assertEqual(
-            resolve_vit_weight_dtype(total_vram_bytes=8 * 1024**3, environ={"VIT_WEIGHT_DTYPE": "bf16"}),
+            resolve_vit_weight_dtype(total_vram_bytes=8 * 1024**3, supports_fp8=True, environ={"VIT_WEIGHT_DTYPE": "bf16"}),
             "bf16",
         )
         self.assertEqual(
-            resolve_vit_weight_dtype(total_vram_bytes=24 * 1024**3, environ={"VIT_WEIGHT_DTYPE": "w8a16"}),
+            resolve_vit_weight_dtype(total_vram_bytes=24 * 1024**3, supports_fp8=True, environ={"VIT_WEIGHT_DTYPE": "w8a16"}),
             "w8a16",
         )
 
