@@ -21,6 +21,10 @@ try:
 except ImportError:
     from sash.kernels.conv1d_fallback import causal_conv1d_fn_fallback as causal_conv1d_fn
 from sash.kernels.arch_profile import get_arch_profile
+from sash.kernels.fp8_fallback import (
+    fp8_linear_rowwise_fallback,
+    probe_scaled_mm_capabilities,
+)
 from sash.kernels.attention_backend import (
     ATTENTION_BACKEND,  # reported by the server's /health
     flash_attn_func,
@@ -244,6 +248,9 @@ def fp8_linear_tensor(x_fp8, scale_a, w_fp8, scale_s):
     return out.reshape(*shape[:-1], w_fp8.shape[0])
 
 _UNIT_SCALE = torch.ones(1, dtype=torch.float32, device=DEVICE)
+_SUPPORTS_ROWWISE_SCALED_MM, _SUPPORTS_UNIT_SCALED_MM = probe_scaled_mm_capabilities(
+    DEVICE, out_dtype=DTYPE, use_fast_accum=_USE_FAST_ACCUM
+)
 
 def _use_tens_f32_fp8(M: int, K: int, N: int) -> bool:
     return M >= 64 and not (K == 4096 and N == 10304)
@@ -264,7 +271,22 @@ def _fp8_linear_or_raw(x_fp8, scale_a, w_fp8, scale_s, raw_ok: bool = False):
         if raw_ok:
             return raw, scale_a, scale_s
         return fp8_epilogue_scale(raw, scale_a, scale_s, out_dtype=DTYPE).reshape(*shape[:-1], N)
-    return torch._scaled_mm(x2d, w_fp8.t(), scale_a=scale_a, scale_b=scale_s, out_dtype=DTYPE).reshape(*shape[:-1], N)
+    if _SUPPORTS_ROWWISE_SCALED_MM:
+        return torch._scaled_mm(
+            x2d, w_fp8.t(), scale_a=scale_a, scale_b=scale_s, out_dtype=DTYPE
+        ).reshape(*shape[:-1], N)
+    return fp8_linear_rowwise_fallback(
+        x2d,
+        scale_a,
+        w_fp8,
+        scale_s,
+        (*shape[:-1], N),
+        out_dtype=DTYPE,
+        supports_unit_fp32=_SUPPORTS_UNIT_SCALED_MM,
+        mm_raw_fn=_fp8_mm_raw,
+        epilogue_fn=fp8_epilogue_scale,
+        raw_ok=raw_ok,
+    )
 
 def fp8_linear(x_fp8, scale_a, w_fp8, scale_s):
     return _fp8_linear_or_raw(x_fp8, scale_a, w_fp8, scale_s, raw_ok=False)

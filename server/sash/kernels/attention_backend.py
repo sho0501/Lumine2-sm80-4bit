@@ -201,7 +201,6 @@ if _HAS_TRITON:
         NSPLIT: tl.constexpr,
     ):
         """Reduce Split-K partial outputs and log-sum-exp states into final [B, T_q, H_q, D]."""
-        del T_Q
         bh = tl.program_id(0)
         m_blk = tl.program_id(1)
         b = bh // H_KV

@@ -1,6 +1,7 @@
 """Unit & CUDA parity/graph tests for C-ABI Marlin DLL loader and Windows server compatibility."""
 from __future__ import annotations
 
+import ast
 import ctypes
 import importlib
 import os
@@ -23,6 +24,7 @@ from sash.kernels import marlin_c_loader as mcl
 from sash.kernels import sm120_fmha
 from sash.kernels import w4a16_marlin as w4m
 from sash.kernels.conv1d_fallback import causal_conv1d_fn_fallback
+from sash.kernels import fp8_fallback
 from sash.kernels.marlin_csrc import build_marlin
 
 with mock.patch.dict(os.environ, {"ATTENTION_BACKEND": "sdpa"}):
@@ -382,6 +384,100 @@ class WindowsCompatTests(unittest.TestCase):
         self.assertIn("KV_CACHE_DTYPE=fp8", text)
         self.assertIn("sho0501/Lumine2-EN-W4A16", text)
         self.assertIn("lumine2_marlin_win64.dll", text)
+
+    def test_triton_jit_kernels_have_no_del_statements(self):
+        kernels_dir = Path(__file__).resolve().parents[1] / "sash" / "kernels"
+        offenders: list[tuple[str, str, int]] = []
+        for py_path in sorted(kernels_dir.glob("*.py")):
+            tree = ast.parse(py_path.read_text(encoding="utf-8"))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.FunctionDef) and any(
+                    "jit" in ast.dump(dec) for dec in node.decorator_list
+                ):
+                    for inner in ast.walk(node):
+                        if isinstance(inner, ast.Delete):
+                            offenders.append((py_path.name, node.name, inner.lineno))
+        self.assertEqual(offenders, [])
+
+    def test_probe_scaled_mm_capabilities(self):
+        def fake_scaled_mm_win(a, b_t, *, scale_a, scale_b, out_dtype, use_fast_accum=True):
+            if scale_a.numel() > 1 or scale_b.numel() > 1:
+                raise RuntimeError("Rowwise scaling is not currently supported on your device")
+            return torch.zeros((a.shape[0], b_t.shape[1]), dtype=out_dtype)
+
+        with mock.patch.object(torch, "_scaled_mm", side_effect=fake_scaled_mm_win, create=True):
+            self.assertEqual(
+                fp8_fallback.probe_scaled_mm_capabilities("cpu", out_dtype=torch.bfloat16),
+                (False, True),
+            )
+
+        with mock.patch.object(
+            torch,
+            "_scaled_mm",
+            side_effect=lambda a, b_t, **kw: torch.zeros((a.shape[0], b_t.shape[1]), dtype=kw["out_dtype"]),
+            create=True,
+        ):
+            self.assertEqual(
+                fp8_fallback.probe_scaled_mm_capabilities("cpu", out_dtype=torch.bfloat16),
+                (True, True),
+            )
+
+    def test_fp8_linear_rowwise_fallback_fast_and_bf16_paths(self):
+        torch.manual_seed(42)
+        for m in (1, 5, 16):
+            k, n = 32, 48
+            x = (torch.randn(m, k) * 0.5).clamp(-4.0, 4.0).to(torch.float8_e4m3fn)
+            w = (torch.randn(n, k) * 0.5).clamp(-4.0, 4.0).to(torch.float8_e4m3fn)
+            sa = torch.rand(m, 1, dtype=torch.float32) + 0.25
+            sb = torch.rand(1, n, dtype=torch.float32) + 0.25
+            ref = (x.float() * sa) @ (w.float() * sb.t()).t()
+
+            seen_rows: list[int] = []
+
+            def fake_mm_raw(x_in: torch.Tensor, w_in: torch.Tensor) -> torch.Tensor:
+                seen_rows.append(x_in.shape[0])
+                self.assertEqual(x_in.shape[0] % 16, 0)
+                return x_in.float() @ w_in.float().t()
+
+            def fake_epilogue(raw: torch.Tensor, s_a: torch.Tensor, s_b: torch.Tensor, *, out_dtype: torch.dtype):
+                return (raw * s_a.reshape(-1, 1) * s_b.reshape(1, -1)).to(out_dtype)
+
+            out_fast = fp8_fallback.fp8_linear_rowwise_fallback(
+                x, sa, w, sb, (1, m, n),
+                out_dtype=torch.bfloat16,
+                supports_unit_fp32=True,
+                mm_raw_fn=fake_mm_raw,
+                epilogue_fn=fake_epilogue,
+                raw_ok=False,
+            )
+            self.assertEqual(out_fast.shape, (1, m, n))
+            self.assertEqual(out_fast.dtype, torch.bfloat16)
+            self.assertLess((out_fast.reshape(m, n).float() - ref).abs().max().item(), 0.2)
+
+            raw_res = fp8_fallback.fp8_linear_rowwise_fallback(
+                x, sa, w, sb, (1, m, n),
+                out_dtype=torch.bfloat16,
+                supports_unit_fp32=True,
+                mm_raw_fn=fake_mm_raw,
+                epilogue_fn=fake_epilogue,
+                raw_ok=True,
+            )
+            self.assertIsInstance(raw_res, tuple)
+            raw_t, out_sa, out_sb = raw_res
+            self.assertEqual(raw_t.shape, (m, n))
+            self.assertTrue(raw_t.is_contiguous())
+            self.assertLess((raw_t * out_sa * out_sb - ref).abs().max().item(), 1e-4)
+
+            out_bf16 = fp8_fallback.fp8_linear_rowwise_fallback(
+                x, sa, w, sb, (1, m, n),
+                out_dtype=torch.bfloat16,
+                supports_unit_fp32=False,
+                raw_ok=False,
+            )
+            self.assertEqual(out_bf16.shape, (1, m, n))
+            self.assertLess((out_bf16.reshape(m, n).float() - ref).abs().max().item(), 0.25)
+
+            self.assertEqual(seen_rows[-1], ((m + 15) // 16) * 16)
 
 
 if __name__ == "__main__":
