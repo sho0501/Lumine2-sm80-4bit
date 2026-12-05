@@ -123,7 +123,9 @@ class DeviceActionGrammar:
             if weights is None:
                 raise ValueError('Sparse grammar head requires model weights')
             self.ids = torch.as_tensor(compiled.action_token_ids.copy(), dtype=torch.long, device=device)
-            if getattr(weights, 'weight_quant', 'fp8') == 'w4a16' or hasattr(weights, 'lm_bf16'):
+            if getattr(weights, 'lm_head_w8', None) is not None:
+                self.short_bf16 = weights.lm_head_w8.dequantize_rows(self.ids).contiguous()
+            elif getattr(weights, 'weight_quant', 'fp8') == 'w4a16' or getattr(weights, 'lm_bf16', None) is not None:
                 self.short_bf16 = weights.lm_bf16.index_select(0, self.ids).contiguous()
             elif weights.lm_fp8.shape[0] == self.vocab:
                 self.short_w = weights.lm_fp8.index_select(0, self.ids).contiguous()
@@ -208,9 +210,10 @@ class DeviceActionGrammar:
         # Mixed steps retain the full head. Ordinary action-only steps load only
         # the exact grammar union; per-state legality is applied during sampling.
         full = (self.scan(tokens) == self.thought).any()
-        if getattr(weights, 'weight_quant', 'fp8') == 'w4a16' or hasattr(weights, 'lm_bf16'):
+        if getattr(weights, 'lm_head_w8', None) is not None or getattr(weights, 'weight_quant', 'fp8') == 'w4a16' or getattr(weights, 'lm_bf16', None) is not None:
+            full_head = weights.lm_head_w8 if getattr(weights, 'lm_head_w8', None) is not None else weights.lm_bf16
             return phase_adaptive_draft_head_bf16(
-                hidden, weights.lm_bf16, self.short_bf16, self.ids, full).bfloat16()
+                hidden, full_head, self.short_bf16, self.ids, full).bfloat16()
         if tp_ctx is not None:
             v_half = weights.lm_fp8.shape[0]
             rows = hidden.shape[0] * hidden.shape[1]

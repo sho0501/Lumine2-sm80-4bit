@@ -412,34 +412,60 @@ def _is_vit_w8_target(key: str) -> bool:
     return any(pat.match(key) for pat in _VIT_W8_PREFIX_PATTERNS)
 
 
-def quantize_vit_to_w8a16(output_dir: Path) -> int:
-    """Post-quantize ViT block & merger linear weights in output shards to symmetric W8A16 INT8."""
+def _is_lm_head_w8_target(key: str) -> bool:
+    return key == "lm_head.weight"
+
+
+def _is_embed_w8_target(key: str) -> bool:
+    return key in ("model.language_model.embed_tokens.weight", "embed_tokens.weight")
+
+
+def quantize_extra_modules_to_w8a16(
+    output_dir: Path,
+    *,
+    vit_8bit: bool = False,
+    lm_head_8bit: bool = False,
+    embed_8bit: bool = False,
+) -> dict[str, int]:
+    """Post-quantize selected non-LLM-body weights in output shards to symmetric per-channel INT8."""
     output_dir = Path(output_dir)
-    converted = 0
+    counts = {"vit": 0, "lm_head": 0, "embed": 0}
+    if not (vit_8bit or lm_head_8bit or embed_8bit):
+        return counts
+
     for shard in _list_safetensors(output_dir):
         tensors: dict[str, torch.Tensor] = {}
         shard_changed = False
         with safe_open(str(shard), framework="pt", device="cpu") as f:
-            keys = list(f.keys())
-            for k in keys:
+            for k in f.keys():
                 t = f.get_tensor(k)
-                if _is_vit_w8_target(k):
+                hit_kind = None
+                if vit_8bit and _is_vit_w8_target(k):
+                    hit_kind = "vit"
+                elif lm_head_8bit and _is_lm_head_w8_target(k):
+                    hit_kind = "lm_head"
+                elif embed_8bit and _is_embed_w8_target(k):
+                    hit_kind = "embed"
+
+                if hit_kind is not None:
                     prefix = k[: -len(".weight")]
                     w_f = t.float()
-                    scale = (w_f.abs().amax(dim=1, keepdim=True).clamp(min=1e-8) / 127.0)
+                    scale = w_f.abs().amax(dim=1, keepdim=True).clamp(min=1e-8) / 127.0
                     w_q = (w_f / scale).round().clamp(-127, 127).to(torch.int8).contiguous()
                     tensors[f"{prefix}.weight_int8"] = w_q
                     tensors[f"{prefix}.weight_scale"] = scale.to(torch.bfloat16).contiguous()
-                    converted += 1
+                    counts[hit_kind] += 1
                     shard_changed = True
                 else:
-                    tensors[k] = t
+                    tensors[k] = t.clone()
         if shard_changed:
-            save_file(tensors, str(shard))
+            tmp_shard = shard.with_suffix(".safetensors.tmp")
+            save_file(tensors, str(tmp_shard))
+            os.replace(tmp_shard, shard)
         del tensors
         gc.collect()
-    print(f"[vit-8bit] Converted {converted} ViT linear weights to symmetric W8A16 (INT8).", flush=True)
-    return converted
+    print(f"[w8a16] Post-quantized modules to symmetric INT8: {counts}", flush=True)
+    return counts
 
 
 def preserve_extra_tensors_and_write_quant_config(
@@ -453,8 +479,10 @@ def preserve_extra_tensors_and_write_quant_config(
     calib_source: str = "auto",
     protected_layers: list[int] | tuple[int, ...] = (),
     vit_8bit: bool = False,
+    lm_head_8bit: bool = False,
+    embed_8bit: bool = False,
 ) -> dict[str, Any]:
-    """Preserve mtp.* and protected BF16 tensors, optionally quantize ViT INT8, write quant_config.json."""
+    """Preserve mtp.* and protected BF16 tensors, apply optional W8A16, write quant_config.json."""
     source_dir = Path(source_dir)
     output_dir = Path(output_dir)
 
@@ -507,7 +535,15 @@ def preserve_extra_tensors_and_write_quant_config(
         if extra_path.exists():
             extra_path.unlink()
 
-    vit_w8_count = quantize_vit_to_w8a16(output_dir) if vit_8bit else 0
+    w8_counts = quantize_extra_modules_to_w8a16(
+        output_dir,
+        vit_8bit=vit_8bit,
+        lm_head_8bit=lm_head_8bit,
+        embed_8bit=embed_8bit,
+    )
+    vit_w8_count = w8_counts["vit"]
+    lm_head_w8_count = w8_counts["lm_head"]
+    embed_w8_count = w8_counts["embed"]
 
     all_out_shards = _list_safetensors(output_dir)
     index_path = output_dir / "model.safetensors.index.json"
@@ -531,18 +567,25 @@ def preserve_extra_tensors_and_write_quant_config(
     lm_head_tied = bool(tie_cfg or not lm_head_present)
 
     w4a16_bytes = 0
-    vit_w8_bytes = 0
+    w8a16_extra_bytes = 0
     bf16_bytes = 0
     quantized_modules: set[str] = set()
+    w8_prefixes: set[str] = set()
+    for shard in all_out_shards:
+        with safe_open(str(shard), framework="pt", device="cpu") as f:
+            for k in f.keys():
+                if k.endswith(".weight_int8"):
+                    w8_prefixes.add(k[: -len(".weight_int8")])
+
     for shard in all_out_shards:
         with safe_open(str(shard), framework="pt", device="cpu") as f:
             for k in f.keys():
                 t = f.get_tensor(k)
                 nbytes = t.numel() * t.element_size()
                 if k.endswith(".weight_int8"):
-                    vit_w8_bytes += nbytes
-                elif k.startswith(("model.visual.", "visual.")) and k.endswith(".weight_scale"):
-                    vit_w8_bytes += nbytes
+                    w8a16_extra_bytes += nbytes
+                elif k.endswith(".weight_scale") and k[: -len(".weight_scale")] in w8_prefixes:
+                    w8a16_extra_bytes += nbytes
                 elif k.endswith(".weight_packed"):
                     quantized_modules.add(k[: -len(".weight_packed")])
                     w4a16_bytes += nbytes
@@ -561,7 +604,7 @@ def preserve_extra_tensors_and_write_quant_config(
                 else:
                     bf16_bytes += nbytes
 
-    total_bytes = w4a16_bytes + vit_w8_bytes + bf16_bytes
+    total_bytes = w4a16_bytes + w8a16_extra_bytes + bf16_bytes
     quant_config = {
         "quant_method": "w4a16_marlin",
         "preset": preset,
@@ -576,6 +619,9 @@ def preserve_extra_tensors_and_write_quant_config(
         "activation_dtype": "bfloat16",
         "vit_quant": "w8a16" if vit_w8_count > 0 else "bf16",
         "vit_w8a16_modules_count": vit_w8_count,
+        "lm_head_quant": "w8a16" if lm_head_w8_count > 0 else "bf16",
+        "embed_quant": "w8a16" if embed_w8_count > 0 else "bf16",
+        "embed_tokens_cpu_default": bool(preset == "ultra-light" or embed_w8_count > 0),
         "protected_layers": list(protected_layers),
         "source_model": source_model_id,
         "lm_head_tied": lm_head_tied,
@@ -583,8 +629,8 @@ def preserve_extra_tensors_and_write_quant_config(
         "protected_prefixes": [
             "model.visual." + (" (W8A16 linears)" if vit_w8_count > 0 else ""),
             "mtp.",
-            "model.language_model.embed_tokens",
-            "lm_head",
+            "model.language_model.embed_tokens" + (" (INT8/CPU-default)" if embed_w8_count > 0 else ""),
+            "lm_head" + (" (W8A16 INT8)" if lm_head_w8_count > 0 else ""),
             "linear_attn.in_proj_a",
             "linear_attn.in_proj_b",
             "conv1d",
@@ -596,7 +642,7 @@ def preserve_extra_tensors_and_write_quant_config(
         "quantized_modules": sorted(quantized_modules),
         "size_gb_breakdown": {
             "w4a16_gb": round(w4a16_bytes / (1024 ** 3), 4),
-            "vit_w8a16_gb": round(vit_w8_bytes / (1024 ** 3), 4),
+            "w8a16_extra_gb": round(w8a16_extra_bytes / (1024 ** 3), 4),
             "bf16_protected_gb": round(bf16_bytes / (1024 ** 3), 4),
             "total_gb": round(total_bytes / (1024 ** 3), 4),
         },
@@ -688,9 +734,7 @@ def verify_checkpoint(
 
     token_check = "skipped"
     if check_tokenizer:
-        from transformers import AutoTokenizer
-
-        tok = AutoTokenizer.from_pretrained(str(output_dir), local_files_only=True)
+        tok = _load_tokenizer_compat(output_dir)
         wrong: list[str] = []
         for text, expected_id in EXPECTED_SPECIAL_TOKENS.items():
             if text == "\n":
@@ -718,15 +762,44 @@ def verify_checkpoint(
     return report
 
 
+def _load_tokenizer_compat(model_dir: Path):
+    """Load AutoTokenizer safely even when tokenizer_config has extra_special_tokens as a list."""
+    from transformers import AutoTokenizer
+
+    try:
+        return AutoTokenizer.from_pretrained(str(model_dir), local_files_only=True)
+    except AttributeError as exc:
+        if "keys" not in str(exc):
+            raise
+        return AutoTokenizer.from_pretrained(
+            str(model_dir), local_files_only=True, extra_special_tokens={}
+        )
+
+
+def _load_processor_compat(model_dir: Path):
+    """Load (processor_or_none, tokenizer) handling transformers extra_special_tokens list-vs-dict."""
+    from transformers import AutoProcessor
+
+    try:
+        proc = AutoProcessor.from_pretrained(str(model_dir), local_files_only=True)
+        tok = proc.tokenizer if hasattr(proc, "tokenizer") else proc
+        return proc, tok
+    except AttributeError as exc:
+        if "keys" not in str(exc):
+            raise
+        tok = _load_tokenizer_compat(model_dir)
+        return None, tok
+
+
 def run_dummy_inference(output_dir: Path) -> None:
     """Load the quantized HF checkpoint and verify finite logits on a dummy prompt."""
     if not torch.cuda.is_available():
         print("[infer] CUDA not available; skipping GPU dummy inference check.", flush=True)
         return
-    from transformers import AutoModelForImageTextToText, AutoTokenizer
+    from transformers import AutoModelForImageTextToText
 
     print("[infer] Running dummy forward sanity check on GPU ...", flush=True)
-    tok = AutoTokenizer.from_pretrained(str(output_dir), local_files_only=True)
+    tok = _load_tokenizer_compat(output_dir)
     model = AutoModelForImageTextToText.from_pretrained(
         str(output_dir),
         torch_dtype=torch.bfloat16,
@@ -757,13 +830,31 @@ def run_dummy_inference(output_dir: Path) -> None:
 
 
 def resolve_effective_settings(args: argparse.Namespace) -> argparse.Namespace:
-    if args.preset == "high-precision":
+    if args.preset == "ultra-light":
+        if args.method == "auto":
+            args.method = "gptq"
+        if args.group_size is None:
+            args.group_size = 128
+        if args.protect_edge_layers is None:
+            args.protect_edge_layers = 0
+        if args.num_samples is None:
+            args.num_samples = 128
+        if args.max_seq_len is None:
+            args.max_seq_len = 1024
+        args.vit_8bit = True
+        args.lm_head_8bit = True
+        args.embed_8bit = True
+    elif args.preset == "high-precision":
         if args.method == "auto":
             args.method = "awq"
         if args.group_size is None:
             args.group_size = 64
         if args.protect_edge_layers is None:
             args.protect_edge_layers = 2
+        if args.num_samples is None:
+            args.num_samples = 256
+        if args.max_seq_len is None:
+            args.max_seq_len = 2048
     else:
         if args.method == "auto":
             args.method = "gptq"
@@ -771,12 +862,16 @@ def resolve_effective_settings(args: argparse.Namespace) -> argparse.Namespace:
             args.group_size = 128
         if args.protect_edge_layers is None:
             args.protect_edge_layers = 0
+        if args.num_samples is None:
+            args.num_samples = 128
+        if args.max_seq_len is None:
+            args.max_seq_len = 1024
     return args
 
 
 def quantize_model(args: argparse.Namespace) -> None:
     from llmcompressor import oneshot
-    from transformers import AutoModelForImageTextToText, AutoProcessor
+    from transformers import AutoModelForImageTextToText
 
     args = resolve_effective_settings(args)
     source_dir = _resolve_source_dir(args.model_id, args.revision, args.local_files_only)
@@ -784,8 +879,7 @@ def quantize_model(args: argparse.Namespace) -> None:
     output_dir.mkdir(parents=True, exist_ok=True)
 
     print(f"[load] Loading processor and BF16 model from {source_dir} ...", flush=True)
-    processor = AutoProcessor.from_pretrained(str(source_dir), local_files_only=True)
-    tokenizer = processor.tokenizer if hasattr(processor, "tokenizer") else processor
+    processor, tokenizer = _load_processor_compat(source_dir)
 
     model = AutoModelForImageTextToText.from_pretrained(
         str(source_dir),
@@ -827,13 +921,20 @@ def quantize_model(args: argparse.Namespace) -> None:
 
     print(f"[save] Saving quantized checkpoint (save_compressed=True) to {output_dir} ...", flush=True)
     model.save_pretrained(str(output_dir), save_compressed=True)
-    processor.save_pretrained(str(output_dir))
+    if processor is not None:
+        processor.save_pretrained(str(output_dir))
+    else:
+        tokenizer.save_pretrained(str(output_dir))
+        for cfg_name in ("preprocessor_config.json", "video_preprocessor_config.json", "chat_template.json"):
+            src_extra = source_dir / cfg_name
+            if src_extra.is_file():
+                shutil.copy2(src_extra, output_dir / cfg_name)
     del model
     gc.collect()
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
 
-    # Run HF dummy inference before custom ViT INT8 weight packing if not skipped
+    # Run HF dummy inference before custom INT8 weight packing if not skipped
     if not args.skip_dummy_infer:
         run_dummy_inference(output_dir)
 
@@ -847,6 +948,8 @@ def quantize_model(args: argparse.Namespace) -> None:
         calib_source=args.calib_source,
         protected_layers=protected_layers,
         vit_8bit=args.vit_8bit,
+        lm_head_8bit=args.lm_head_8bit,
+        embed_8bit=args.embed_8bit,
     )
     print(f"[quant_config] {json.dumps(qcfg['size_gb_breakdown'])}", flush=True)
 
@@ -897,9 +1000,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--preset",
-        choices=("high-precision", "standard"),
+        choices=("ultra-light", "high-precision", "standard"),
         default="high-precision",
-        help="high-precision -> awq + gs=64 + protect first/last 2 layers; standard -> gptq + gs=128 + 0 edge layers",
+        help="ultra-light -> gptq gs=128 + INT8 ViT/lm_head/embed (~5 GB VRAM); high-precision -> awq gs=64 + edge layers; standard -> gptq gs=128",
     )
     parser.add_argument(
         "--method",
@@ -911,10 +1014,20 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--vit-8bit",
         action="store_true",
-        help="Quantize ViT linear weights to W8A16 (INT8) to save ~50% ViT VRAM on 8-12 GB GPUs",
+        help="Quantize ViT linear weights to W8A16 (INT8) to save ~50% ViT VRAM",
     )
-    parser.add_argument("--num-samples", type=int, default=256)
-    parser.add_argument("--max-seq-len", type=int, default=2048)
+    parser.add_argument(
+        "--lm-head-8bit",
+        action="store_true",
+        help="Quantize lm_head to per-channel W8A16 (INT8) to halve lm_head VRAM (~1 GB -> ~0.5 GB)",
+    )
+    parser.add_argument(
+        "--embed-8bit",
+        action="store_true",
+        help="Quantize embed_tokens to per-channel INT8 (CPU offload by default at serve time)",
+    )
+    parser.add_argument("--num-samples", type=int, default=None)
+    parser.add_argument("--max-seq-len", type=int, default=None)
     parser.add_argument(
         "--calib-source",
         choices=("auto", "lumine2-data", "synthetic", "chat"),

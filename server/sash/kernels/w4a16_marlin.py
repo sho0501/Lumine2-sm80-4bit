@@ -451,24 +451,47 @@ class BF16Linear:
         return F.linear(x, self.weight, self.bias)
 
 
+def dequantize_int8_weight(
+    weight_int8: torch.Tensor,
+    weight_scale: torch.Tensor,
+    dtype: torch.dtype = torch.bfloat16,
+) -> torch.Tensor:
+    """Dequantize symmetric per-channel INT8 weight [N, K] + scale [N, 1] -> dtype."""
+    return weight_int8.to(dtype) * weight_scale.to(dtype)
+
+
 class W8A16Linear:
-    """Symmetric per-channel INT8 weight + BF16 activation linear wrapper (e.g. ViT 8-bit)."""
+    """Symmetric per-channel INT8 weight + BF16 activation linear wrapper (ViT / lm_head 8-bit)."""
 
     def __init__(
         self,
         weight_int8: torch.Tensor,
         weight_scale: torch.Tensor,
         bias: torch.Tensor | None = None,
+        chunk_rows: int = 32768,
     ):
         self.weight_int8 = weight_int8
         self.weight_scale = weight_scale
         self.bias = bias
+        self.chunk_rows = int(chunk_rows)
         self.out_features, self.in_features = weight_int8.shape
         self.backend = "w8a16"
 
     def __call__(self, x: torch.Tensor) -> torch.Tensor:
-        w_bf16 = self.weight_int8.to(x.dtype) * self.weight_scale.to(x.dtype)
-        return F.linear(x, w_bf16, self.bias)
+        if self.out_features <= self.chunk_rows:
+            w_bf16 = dequantize_int8_weight(self.weight_int8, self.weight_scale, dtype=x.dtype)
+            return F.linear(x, w_bf16, self.bias)
+        out = torch.empty((*x.shape[:-1], self.out_features), dtype=x.dtype, device=x.device)
+        for r0 in range(0, self.out_features, self.chunk_rows):
+            r1 = min(r0 + self.chunk_rows, self.out_features)
+            w_chunk = dequantize_int8_weight(self.weight_int8[r0:r1], self.weight_scale[r0:r1], dtype=x.dtype)
+            b_chunk = self.bias[r0:r1] if self.bias is not None else None
+            out[..., r0:r1] = F.linear(x, w_chunk, b_chunk)
+        return out
+
+    def dequantize_rows(self, idx: torch.Tensor, dtype: torch.dtype = torch.bfloat16) -> torch.Tensor:
+        """Dequantize a subset of output rows (e.g. MTP / grammar shortlists) to BF16."""
+        return dequantize_int8_weight(self.weight_int8[idx], self.weight_scale[idx], dtype=dtype).contiguous()
 
     @classmethod
     def from_safetensors(
@@ -478,12 +501,13 @@ class W8A16Linear:
         device: str | torch.device,
         *,
         bias: torch.Tensor | None = None,
+        chunk_rows: int = 32768,
     ) -> "W8A16Linear":
         w8 = sd[f"{prefix}.weight_int8"].to(device)
         ws = sd[f"{prefix}.weight_scale"].to(torch.bfloat16).to(device)
         if bias is not None:
             bias = bias.to(torch.bfloat16).to(device)
-        return cls(w8, ws, bias=bias)
+        return cls(w8, ws, bias=bias, chunk_rows=chunk_rows)
 
 
 def embed_lookup(input_ids: torch.Tensor, embed_weight: torch.Tensor) -> torch.Tensor:

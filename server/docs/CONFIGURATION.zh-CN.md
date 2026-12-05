@@ -550,8 +550,8 @@ MODEL_PATH=/path/to/local/model MAX_LEN=131072 bash start.sh --port 8000
     <tr>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">EMBED_<wbr>TOKENS_<wbr>CPU</code></td>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">bool</td>
-      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">0</code></td>
-      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">将 embed_<wbr>tokens 保留在锁页 CPU 内存中，仅将查表得到的词向量传回 GPU（可节省约 1.5-2 GB 显存且零精度损失；会自动禁用 CUDA 图）。 <em>（高级）</em></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">—</td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">将 embed_<wbr>tokens 保留在锁页 CPU 内存中，仅将查表得到的词向量传回 GPU（ultra-light 检查点默认启用，其余默认 0；可节省约 1.5-2 GB 显存且自动禁用 CUDA 图）。 <em>（高级）</em></td>
     </tr>
     <tr>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">SM90_<wbr>FA3_<wbr>KV</code></td>

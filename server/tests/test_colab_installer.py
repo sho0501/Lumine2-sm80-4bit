@@ -193,6 +193,47 @@ class TestColabInstaller(unittest.TestCase):
         self.assertTrue(all("<|action_start|>" in t and "<|action_end|>" in t for t in texts))
         self.assertTrue(any("<|thought_start|>" in t for t in texts))
 
+    def test_ultra_light_preset_and_w8a16_post_quant(self):
+        import torch
+        from safetensors import safe_open
+        from safetensors.torch import save_file
+
+        args = QMOD.parse_args(["--preset", "ultra-light"])
+        eff = QMOD.resolve_effective_settings(args)
+        self.assertEqual(eff.method, "gptq")
+        self.assertEqual(eff.group_size, 128)
+        self.assertEqual(eff.protect_edge_layers, 0)
+        self.assertEqual(eff.num_samples, 128)
+        self.assertEqual(eff.max_seq_len, 1024)
+        self.assertTrue(eff.vit_8bit)
+        self.assertTrue(eff.lm_head_8bit)
+        self.assertTrue(eff.embed_8bit)
+
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            shard = p / "model.safetensors"
+            save_file(
+                {
+                    "model.visual.blocks.0.attn.qkv.weight": torch.randn((16, 32), dtype=torch.bfloat16),
+                    "lm_head.weight": torch.randn((32, 32), dtype=torch.bfloat16),
+                    "model.language_model.embed_tokens.weight": torch.randn((32, 32), dtype=torch.bfloat16),
+                    "mtp.layers.0.self_attn.o_proj.weight": torch.randn((32, 32), dtype=torch.bfloat16),
+                    "model.language_model.layers.0.input_layernorm.weight": torch.ones((32,), dtype=torch.bfloat16),
+                },
+                str(shard),
+            )
+            counts = QMOD.quantize_extra_modules_to_w8a16(
+                p, vit_8bit=True, lm_head_8bit=True, embed_8bit=True
+            )
+            self.assertEqual(counts, {"vit": 1, "lm_head": 1, "embed": 1})
+            with safe_open(str(shard), framework="pt", device="cpu") as f:
+                keys = set(f.keys())
+            self.assertIn("model.visual.blocks.0.attn.qkv.weight_int8", keys)
+            self.assertIn("lm_head.weight_int8", keys)
+            self.assertIn("model.language_model.embed_tokens.weight_int8", keys)
+            self.assertIn("mtp.layers.0.self_attn.o_proj.weight", keys)
+            self.assertIn("model.language_model.layers.0.input_layernorm.weight", keys)
+
     def test_get_pinned_prebuilt_wheel(self):
         cc = MOD.get_pinned_prebuilt_wheel("causal_conv1d", "cp312", "cu12", "2.8", "TRUE")
         fa = MOD.get_pinned_prebuilt_wheel("flash_attn", "cp312", "cu12", "2.8", "TRUE")

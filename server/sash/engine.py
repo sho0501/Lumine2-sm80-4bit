@@ -63,6 +63,7 @@ from sash.kernels.w4a16_marlin import (
     BF16Linear,
     W4A16MarlinLinear,
     W8A16Linear,
+    dequantize_int8_weight,
     detect_weight_quant,
     embed_lookup,
     load_quant_config,
@@ -367,8 +368,10 @@ def _load_draft_head(w, lm_fp8_full=None, lm_s_full=None, tp_rank: int = 0, tp_s
     w.reason_draft_lm_bf16 = None
     w.peer_reason_draft_ids = None
     if is_w4a16:
+        lm_w8 = getattr(w, "lm_head_w8", None)
         src_bf16 = w.lm_bf16
     else:
+        lm_w8 = None
         src_fp8 = w.lm_fp8 if lm_fp8_full is None else lm_fp8_full
         src_s = w.lm_s if lm_s_full is None else lm_s_full
     if config.is_disabled(DRAFT_VOCAB_PATH):
@@ -391,10 +394,15 @@ def _load_draft_head(w, lm_fp8_full=None, lm_s_full=None, tp_rank: int = 0, tp_s
     idx = torch.tensor(ids, dtype=torch.long, device=DEVICE)
     w.draft_ids = idx
     if is_w4a16:
-        w.draft_lm_bf16 = src_bf16[idx].contiguous()
+        w.draft_lm_bf16 = lm_w8.dequantize_rows(idx) if lm_w8 is not None else src_bf16[idx].contiguous()
+        full_mb = (
+            lm_w8.weight_int8.numel() / 1e6
+            if lm_w8 is not None
+            else src_bf16.numel() * 2 / 1e6
+        )
         if tp_rank == 0:
             print(f"[draft head] shortlist K={len(ids)} BF16 "
-                  f"({w.draft_lm_bf16.numel()*2/1e6:.1f} MB vs {src_bf16.numel()*2/1e6:.0f} MB full), "
+                  f"({w.draft_lm_bf16.numel()*2/1e6:.1f} MB vs {full_mb:.0f} MB full), "
                   f"corpus coverage {meta.get('coverage', float('nan'))*100:.4f}%")
         _load_reasoning_draft_head(w, None, None, tp_rank=tp_rank, tp_size=tp_size)
         return
@@ -439,9 +447,15 @@ def _load_reasoning_draft_head(w, src_fp8, src_s, tp_rank: int = 0, tp_size: int
     if is_w4a16:
         idx = torch.tensor(ids, dtype=torch.long, device=DEVICE)
         w.reason_draft_ids = idx
-        w.reason_draft_lm_bf16 = w.lm_bf16[idx].contiguous()
+        lm_w8 = getattr(w, "lm_head_w8", None)
+        w.reason_draft_lm_bf16 = lm_w8.dequantize_rows(idx) if lm_w8 is not None else w.lm_bf16[idx].contiguous()
+        full_mb = (
+            lm_w8.weight_int8.numel() / 1e6
+            if lm_w8 is not None
+            else w.lm_bf16.numel() * 2 / 1e6
+        )
         print(f"[reasoning draft head] shortlist K={len(ids)} BF16 "
-              f"({w.reason_draft_lm_bf16.numel()*2/1e6:.1f} MB vs {w.lm_bf16.numel()*2/1e6:.0f} MB full)")
+              f"({w.reason_draft_lm_bf16.numel()*2/1e6:.1f} MB vs {full_mb:.0f} MB full)")
         return
     if tp_size == 2:
         half = len(ids) // 2
@@ -462,9 +476,30 @@ def _load_reasoning_draft_head(w, src_fp8, src_s, tp_rank: int = 0, tp_size: int
     print(f"[reasoning draft head] shortlist K={len(ids)} "
           f"({w.reason_draft_lm_fp8.numel()/1e6:.1f} MB vs {src_fp8.numel()/1e6:.0f} MB full)")
 
-def _load_embed_weight(sd, key):
-    w_cpu = sd[key].to(DTYPE)
-    if config.get_bool("EMBED_TOKENS_CPU"):
+def _lm_head_linear(x, w):
+    lm_w8 = getattr(w, "lm_head_w8", None)
+    if lm_w8 is not None:
+        return lm_w8(x)
+    return F.linear(x, w.lm_bf16)
+
+
+def _should_offload_embed_cpu(qcfg: dict | None = None) -> bool:
+    return config.get_bool(
+        "EMBED_TOKENS_CPU",
+        default=bool((qcfg or {}).get("embed_tokens_cpu_default", False)),
+    )
+
+
+def _load_embed_weight(sd, prefix="model.language_model.embed_tokens", qcfg: dict | None = None):
+    if f"{prefix}.weight_int8" in sd:
+        w_cpu = dequantize_int8_weight(
+            sd[f"{prefix}.weight_int8"].cpu(),
+            sd[f"{prefix}.weight_scale"].cpu(),
+            dtype=DTYPE,
+        )
+    else:
+        w_cpu = sd[f"{prefix}.weight"].to(DTYPE)
+    if _should_offload_embed_cpu(qcfg):
         if torch.cuda.is_available():
             try:
                 w_cpu = w_cpu.pin_memory()
@@ -485,9 +520,20 @@ def _load_weights_w4a16(path, sd):
     w.quant_config = qcfg
     w.tp_rank = 0
     w.tp_size = 1
-    w.embed = _load_embed_weight(sd, "model.language_model.embed_tokens.weight")
+    w.embed = _load_embed_weight(sd, "model.language_model.embed_tokens", qcfg=qcfg)
     w.norm = t("model.language_model.norm.weight")
-    w.lm_bf16 = t("lm_head.weight") if "lm_head.weight" in sd else t("model.language_model.embed_tokens.weight")
+    if "lm_head.weight_int8" in sd:
+        w.lm_head_w8 = W8A16Linear.from_safetensors(sd, "lm_head", DEVICE)
+        w.lm_bf16 = None
+    elif "lm_head.weight" in sd:
+        w.lm_head_w8 = None
+        w.lm_bf16 = t("lm_head.weight")
+    elif "model.language_model.embed_tokens.weight_int8" in sd:
+        w.lm_head_w8 = W8A16Linear.from_safetensors(sd, "model.language_model.embed_tokens", DEVICE)
+        w.lm_bf16 = None
+    else:
+        w.lm_head_w8 = None
+        w.lm_bf16 = t("model.language_model.embed_tokens.weight")
     _load_draft_head(w, tp_rank=0, tp_size=1)
 
     w.layers = []
@@ -632,7 +678,7 @@ def load_weights(path, tp_rank: int | None = None, tp_size: int | None = None):
     w.weight_quant = "fp8"
     w.tp_rank = tp_rank
     w.tp_size = tp_size
-    w.embed  = _load_embed_weight(sd, "model.language_model.embed_tokens.weight")
+    w.embed  = _load_embed_weight(sd, "model.language_model.embed_tokens")
     w.norm   = t("model.language_model.norm.weight")
     lm_key   = "lm_head.weight" if "lm_head.weight" in sd else "model.language_model.embed_tokens.weight"
     lm_fp8_full, lm_s_full = fp8_quant_w(sd[lm_key].to(DTYPE).to(DEVICE))
@@ -1150,7 +1196,7 @@ def _prefill(input_ids, ex, req, pixel_values=None, grid_thw=None):
         tp_ctx.gather_vocab_half_bf16(half, 1, v_half)
         return hidden_last, None
     if getattr(ex.w, "weight_quant", "fp8") == "w4a16":
-        return hidden_last, F.linear(hidden_last, ex.w.lm_bf16)
+        return hidden_last, _lm_head_linear(hidden_last, ex.w)
     return hidden_last, fp8w_bf16a_gemm(hidden_last, ex.w.lm_fp8, ex.w.lm_s)  # [B, 1, VOCAB]
 
 # ── decode helpers ────────────────────────────────────────────────────────────
@@ -1330,8 +1376,9 @@ def _mtp_body(h, ex, cos, sin):
     if is_w4a16:
         if PHASE_ADAPTIVE_DRAFT:
             from sash.kernels.phase_draft_head import phase_adaptive_draft_head_bf16
+            full_head = getattr(w, "lm_head_w8", None) or w.lm_bf16
             return act, phase_adaptive_draft_head_bf16(
-                act, w.lm_bf16, w.draft_lm_bf16,
+                act, full_head, w.draft_lm_bf16,
                 w.draft_ids, ex.mtp_phase_out,
                 reason_w=getattr(w, "reason_draft_lm_bf16", None),
                 reason_ids=getattr(w, "reason_draft_ids", None),
@@ -1340,7 +1387,7 @@ def _mtp_body(h, ex, cos, sin):
             )
         if w.draft_ids is not None:
             return act, F.linear(act, w.draft_lm_bf16)
-        return act, F.linear(act, w.lm_bf16)
+        return act, _lm_head_linear(act, w)
     if PHASE_ADAPTIVE_DRAFT:
         from sash.kernels.phase_draft_head import phase_adaptive_draft_head
         if tp_ctx is not None:
@@ -1672,7 +1719,7 @@ def _target_head(hidden, ex):
     if ex.action_grammar is not None and ex.action_grammar.sparse_head:
         return ex.action_grammar.project(hidden, ex.tok, ex.w, tp_ctx=tp_ctx)
     if getattr(ex.w, "weight_quant", "fp8") == "w4a16":
-        return F.linear(hidden, ex.w.lm_bf16)
+        return _lm_head_linear(hidden, ex.w)
     if tp_ctx is not None:
         v_half = ex.w.lm_fp8.shape[0]
         half = fp8w_bf16a_gemm(hidden, ex.w.lm_fp8, ex.w.lm_s)

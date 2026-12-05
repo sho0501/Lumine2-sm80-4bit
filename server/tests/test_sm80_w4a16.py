@@ -184,6 +184,12 @@ class W4A16LinearTests(unittest.TestCase):
         torch.testing.assert_close(w8_lin(x), F.linear(x, w_dequant, bias), rtol=0, atol=0)
         torch.testing.assert_close(w8_lin(x), F.linear(x, w1, bias), rtol=0.15, atol=0.2)
 
+        # 2b. Chunked W8A16Linear parity & shortlist dequantize_rows (lm_head path)
+        w8_chunked = W8A16Linear(w_q, scale.to(torch.bfloat16), bias=bias, chunk_rows=12)
+        torch.testing.assert_close(w8_chunked(x), F.linear(x, w_dequant, bias), rtol=0, atol=0)
+        row_idx = torch.tensor([1, 5, 19], dtype=torch.long)
+        torch.testing.assert_close(w8_chunked.dequantize_rows(row_idx), w_dequant[row_idx], rtol=0, atol=0)
+
         # 3. CPU embed_lookup helper
         emb = torch.randn((16, 8), dtype=torch.bfloat16)
         ids = torch.tensor([[1, 3, 5]], dtype=torch.long)
