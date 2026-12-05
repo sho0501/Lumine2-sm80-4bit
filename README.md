@@ -2,6 +2,7 @@
 
 <p align="center">
   <a href="https://github.com/LumineResearch/Lumine2"><img src="https://img.shields.io/badge/Upstream-LumineResearch%2FLumine2-0077ff?style=for-the-badge" alt="Upstream"></a>
+  <a href="https://huggingface.co/sho0501/Lumine2-EN-W4A16"><img src="https://img.shields.io/badge/4--bit_Model-sho0501%2FLumine2--EN--W4A16-ff9d00?style=for-the-badge&logo=huggingface&logoColor=white" alt="4-bit Model"></a>
   <a href="https://huggingface.co/LumineResearch/Lumine2-EN"><img src="https://img.shields.io/badge/Base_Model-Lumine2--EN-ffd21e?style=for-the-badge&logo=huggingface&logoColor=white" alt="Base Model"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-green?style=for-the-badge" alt="License"></a>
 </p>
@@ -22,30 +23,39 @@
 
 ---
 
-## Quick Start (Google Colab Workflow)
+## Quick Start
 
-### 1. Clone this repository
+Pre-quantized 4-bit checkpoint: **[`sho0501/Lumine2-EN-W4A16`](https://huggingface.co/sho0501/Lumine2-EN-W4A16)** (~8.4 GB total; no manual quantization required).
+
+### Option A: Google Colab (L4 / A100)
+
+Open and run [`colab/test_lumine2_sm80_colab.ipynb`](colab/test_lumine2_sm80_colab.ipynb):
+1. Installs SM80+ dependencies quickly via [`colab/install_sm80_deps.py`](colab/install_sm80_deps.py) (`uv` + prebuilt `flash-attn`/`causal-conv1d` wheels + Google Drive wheel cache + live logs)
+2. Downloads [`sho0501/Lumine2-EN-W4A16`](https://huggingface.co/sho0501/Lumine2-EN-W4A16) from Hugging Face Hub by default
+3. Runs `python -m sash.check_install --smoke`, starts `server/start.sh`, verifies `/health`, and benchmarks 20 steps of 720p inference
+4. Exposes port `8000` via `cloudflared` so the Windows client (`client/run.py`) can connect directly
+
+### Option B: Local Linux / WSL2 (RTX 30 / 40 / A100)
 
 ```bash
 git clone https://github.com/sho0501/Lumine2-sm80-4bit.git
 cd Lumine2-sm80-4bit
+
+# Download pre-quantized 4-bit weights
+hf download sho0501/Lumine2-EN-W4A16 --local-dir ~/models/Lumine2-EN-W4A16
+
+# Fast setup (uv + prebuilt wheels, no Drive cache)
+python colab/install_sm80_deps.py --server-dir server --wheel-cache-dir "" --align-torch
+
+# Start server (set MAX_LEN=32768 for 12-24 GB GPUs)
+cd server
+MODEL_PATH=~/models/Lumine2-EN-W4A16 MAX_LEN=32768 bash start.sh --port 8000 --idle-reset-secs 3600
 ```
 
-### 2. Quantize `LumineResearch/Lumine2-EN` to W4A16
+### Optional: Re-quantize from Base Weights or Upload
 
-Run [`colab/quantize_lumine2_w4a16.ipynb`](colab/quantize_lumine2_w4a16.ipynb) on Google Colab (L4 or A100) to convert the model using [`colab/quantize_lumine2_w4a16.py`](colab/quantize_lumine2_w4a16.py) and save the safetensors + `quant_config.json` checkpoint to Google Drive or Hugging Face Hub.
-
-### 3. (Optional) Upload the Drive Checkpoint to Hugging Face Hub
-
-If your quantized checkpoint is already in Google Drive (default `/content/drive/MyDrive/lumine2/lumine2-en-w4a16`), run [`colab/upload_to_hf_colab.ipynb`](colab/upload_to_hf_colab.ipynb) (CPU runtime is sufficient) to generate an Apache-2.0 model card and upload it to Hugging Face Hub.
-
-### 4. Smoke Test, Benchmark & Connect the Windows Client
-
-Run [`colab/test_lumine2_sm80_colab.ipynb`](colab/test_lumine2_sm80_colab.ipynb) on Google Colab (L4 / A100) to:
-1. Install `server/requirements-sm80.txt` and verify [`sash.check_install --smoke`](server/sash/check_install.py)
-2. Start `server/start.sh` and check `/health`
-3. Run a 20-step 720p inference benchmark (mean latency, peak VRAM, Action Grammar compliance)
-4. Expose port `8000` via `cloudflared` so the Windows client (`client/run.py`) can connect directly
+- Re-quantize `LumineResearch/Lumine2-EN` (`Lumine2`) from scratch on Colab: [`colab/quantize_lumine2_w4a16.ipynb`](colab/quantize_lumine2_w4a16.ipynb) ([`colab/quantize_lumine2_w4a16.py`](colab/quantize_lumine2_w4a16.py))
+- Upload a Google Drive checkpoint to Hugging Face Hub: [`colab/upload_to_hf_colab.ipynb`](colab/upload_to_hf_colab.ipynb)
 
 ---
 
