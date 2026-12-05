@@ -220,18 +220,32 @@ def main():
         flash_attn_func,
         flash_attn_with_kvcache,
     )
-    for name in ('torchvision', 'transformers', 'fla', 'causal_conv1d', 'fastapi', 'uvicorn'):
+    for name in ('torchvision', 'transformers', 'fla', 'fastapi', 'uvicorn'):
         importlib.import_module(name)
     # The third-party symbols the server imports; fail here rather than at model load.
     from transformers import AutoProcessor, AutoTokenizer  # noqa: F401
     from transformers.image_processing_utils_fast import SizeDict  # noqa: F401
     from fla.ops.gated_delta_rule import chunk_gated_delta_rule  # noqa: F401
-    from causal_conv1d import causal_conv1d_fn  # noqa: F401
+    try:
+        from causal_conv1d import causal_conv1d_fn  # noqa: F401
+        has_causal_conv1d = True
+    except ImportError:
+        from sash.kernels.conv1d_fallback import causal_conv1d_fn_fallback as causal_conv1d_fn  # noqa: F401
+        has_causal_conv1d = False
     packages = ('torch', 'torchvision', 'triton', 'transformers', 'flash-linear-attention',
                 'causal-conv1d', 'flash_attn_3')
-    versions = {p: importlib.metadata.version(p) for p in packages if p != 'flash_attn_3' or ATTENTION_BACKEND == 'fa3'}
+    versions = {}
+    for p in packages:
+        if p == 'flash_attn_3' and ATTENTION_BACKEND != 'fa3':
+            continue
+        try:
+            versions[p] = importlib.metadata.version(p)
+        except importlib.metadata.PackageNotFoundError:
+            versions[p] = 'fallback' if (p == 'causal-conv1d' and not has_causal_conv1d) else 'missing'
+    from sash.kernels.w4a16_marlin import get_marlin_probe_info
     result = dict(python=sys.version.split()[0], machine=platform.machine(), packages=versions,
-                  attention_module=flash_attn_func.__module__, defaults=config.snapshot())
+                  attention_module=flash_attn_func.__module__, marlin_probe=get_marlin_probe_info(),
+                  defaults=config.snapshot())
     sm120_ready = False
     if not args.imports_only:
         if not torch.cuda.is_available():

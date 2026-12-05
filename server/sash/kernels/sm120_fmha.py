@@ -30,7 +30,11 @@ Causal mask uses bottom-right alignment: query i attends to key j when
 ``apache-tvm-ffi``, and ``cuda-bindings`` on an SM120 GPU.
 """
 
-import fcntl
+from contextlib import contextmanager
+try:
+    import fcntl
+except ImportError:  # Windows does not ship fcntl
+    fcntl = None
 import functools
 import hashlib
 import importlib.metadata
@@ -164,9 +168,34 @@ def _cache_base_dir() -> Path:
     return candidates[-1]
 
 
+@contextmanager
+def _exclusive_file_lock(lock_path: Path):
+    """Acquire a cross-platform exclusive file lock (fcntl.flock on POSIX, msvcrt on Windows)."""
+    with open(lock_path, "a+", encoding="utf-8") as lock_file:
+        if fcntl is not None:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+        else:
+            import msvcrt
+
+            lock_file.seek(0)
+            msvcrt.locking(lock_file.fileno(), msvcrt.LK_LOCK, 1)
+            try:
+                yield
+            finally:
+                lock_file.seek(0)
+                try:
+                    msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)
+                except OSError:
+                    pass
+
+
 def _read_meta(meta_path: Path):
     try:
-        with open(meta_path) as f:
+        with open(meta_path, encoding="utf-8") as f:
             return json.load(f)
     except Exception:
         return None
@@ -192,39 +221,35 @@ def _load_or_compile_kernel(kernel_name: str, device: torch.device, compile_fn):
         object_path = module_dir / f"{safe_kernel}.o"
         meta_path = module_dir / "meta.json"
         lock_path = cache_base / f"{module_dir_name}.lock"
-        with open(lock_path, "a+") as lock_file:
-            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
-            try:
-                if object_path.exists() and _read_meta(meta_path) == expected_meta:
-                    try:
-                        mod = cute.runtime.load_module(str(object_path), enable_tvm_ffi=True)
-                        return getattr(mod, symbol)
-                    except Exception:
-                        pass
-                if module_dir.exists() and _read_meta(meta_path) != expected_meta:
-                    shutil.rmtree(module_dir, ignore_errors=True)
-                compiled = compile_fn()
+        with _exclusive_file_lock(lock_path):
+            if object_path.exists() and _read_meta(meta_path) == expected_meta:
                 try:
-                    module_dir.mkdir(parents=True, exist_ok=True)
-                    tmp_obj = object_path.with_suffix(f".o.tmp.{os.getpid()}")
-                    tmp_meta = meta_path.with_suffix(f".json.tmp.{os.getpid()}")
-                    try:
-                        compiled.export_to_c(str(tmp_obj), function_name=symbol)
-                        os.replace(tmp_obj, object_path)
-                        if _read_meta(meta_path) != expected_meta:
-                            with open(tmp_meta, "w") as f:
-                                json.dump(expected_meta, f, indent=2)
-                            os.replace(tmp_meta, meta_path)
-                    finally:
-                        for tmp in (tmp_obj, tmp_meta):
-                            if tmp.exists():
-                                tmp.unlink()
                     mod = cute.runtime.load_module(str(object_path), enable_tvm_ffi=True)
                     return getattr(mod, symbol)
                 except Exception:
-                    return compiled
-            finally:
-                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+                    pass
+            if module_dir.exists() and _read_meta(meta_path) != expected_meta:
+                shutil.rmtree(module_dir, ignore_errors=True)
+            compiled = compile_fn()
+            try:
+                module_dir.mkdir(parents=True, exist_ok=True)
+                tmp_obj = object_path.with_suffix(f".o.tmp.{os.getpid()}")
+                tmp_meta = meta_path.with_suffix(f".json.tmp.{os.getpid()}")
+                try:
+                    compiled.export_to_c(str(tmp_obj), function_name=symbol)
+                    os.replace(tmp_obj, object_path)
+                    if _read_meta(meta_path) != expected_meta:
+                        with open(tmp_meta, "w", encoding="utf-8") as f:
+                            json.dump(expected_meta, f, indent=2)
+                        os.replace(tmp_meta, meta_path)
+                finally:
+                    for tmp in (tmp_obj, tmp_meta):
+                        if tmp.exists():
+                            tmp.unlink()
+                mod = cute.runtime.load_module(str(object_path), enable_tvm_ffi=True)
+                return getattr(mod, symbol)
+            except Exception:
+                return compiled
     except OSError:
         return compile_fn()
 

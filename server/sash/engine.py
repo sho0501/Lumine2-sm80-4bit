@@ -16,7 +16,10 @@ from sash.kernels.mtp_temperature import temperatures_from_env as mtp_temperatur
 from pathlib import Path
 from safetensors.torch import load_file
 from fla.ops.gated_delta_rule import chunk_gated_delta_rule
-from causal_conv1d import causal_conv1d_fn
+try:
+    from causal_conv1d import causal_conv1d_fn
+except ImportError:
+    from sash.kernels.conv1d_fallback import causal_conv1d_fn_fallback as causal_conv1d_fn
 from sash.kernels.arch_profile import get_arch_profile
 from sash.kernels.attention_backend import (
     ATTENTION_BACKEND,  # reported by the server's /health
@@ -92,7 +95,8 @@ DTYPE  = torch.bfloat16
 # ── geometry (derived from model config) ──────────────────────────────────────
 def _load_geometry(model_path):
     import json
-    cfg  = json.load(open(Path(model_path) / "config.json"))
+    with open(Path(model_path) / "config.json", encoding="utf-8") as f:
+        cfg = json.load(f)
     lm   = cfg.get("text_config", cfg)
     rope = lm.get("rope_parameters", {})
 
@@ -390,7 +394,8 @@ def _load_draft_head(w, lm_fp8_full=None, lm_s_full=None, tp_rank: int = 0, tp_s
     if not p.exists():
         print(f"[draft head] {p} not found — using the full {VOCAB}-row lm_head")
         return
-    meta = json.load(open(p))
+    with open(p, encoding="utf-8") as f:
+        meta = json.load(f)
     ids  = meta["ids"]
     if meta.get("vocab") not in (None, VOCAB):
         print(f"[draft head] {p} built for vocab {meta['vocab']} != {VOCAB} — ignoring")
@@ -443,7 +448,8 @@ def _load_reasoning_draft_head(w, src_fp8, src_s, tp_rank: int = 0, tp_size: int
         p = config.ROOT / p
     if not p.exists():
         return
-    meta = json.load(open(p))
+    with open(p, encoding="utf-8") as f:
+        meta = json.load(f)
     ids = meta["ids"]
     if meta.get("vocab") not in (None, VOCAB):
         print(f"[reasoning draft head] {p} built for vocab {meta['vocab']} != {VOCAB} — ignoring")
@@ -611,7 +617,8 @@ def _load_weights_w4a16(path, sd):
 
     vp = "model.visual."
     if any(k.startswith(vp) for k in sd):
-        vcfg = json.load(open(Path(path) / "config.json")).get("vision_config", {})
+        with open(Path(path) / "config.json", encoding="utf-8") as f:
+            vcfg = json.load(f).get("vision_config", {})
         w.vit = W()
         w.vit.weight_quant = "w4a16"
         w.vit.hidden = vcfg["hidden_size"]
@@ -822,7 +829,8 @@ def load_weights(path, tp_rank: int | None = None, tp_size: int | None = None):
     vp = "model.visual."
     if any(k.startswith(vp) for k in sd):
         import json
-        vcfg         = json.load(open(Path(path) / "config.json")).get("vision_config", {})
+        with open(Path(path) / "config.json", encoding="utf-8") as f:
+            vcfg = json.load(f).get("vision_config", {})
         w.vit        = W()
         w.vit.hidden = vcfg["hidden_size"]        # 768 (0.8B) or 1152 (9B)
         w.vit.heads  = vcfg["num_heads"]          # 12 or 16

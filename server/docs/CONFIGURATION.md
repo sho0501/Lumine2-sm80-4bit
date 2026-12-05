@@ -518,7 +518,7 @@ KV cache precision, attention backends and architecture-specific kernel switches
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">ATTENTION_<wbr>BACKEND</code></td>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">str</td>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">—</td>
-      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">Prefill attention: fa3 (Hopper) or fa2. Default: fa3 on SM90, fa2 elsewhere.</td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">Prefill attention: fa3 (Hopper), fa2, or sdpa (PyTorch fallback). Default: fa3 on SM90, fa2 elsewhere.</td>
     </tr>
   </tbody>
 </table>
@@ -540,6 +540,12 @@ KV cache precision, attention backends and architecture-specific kernel switches
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">auto</code> | <code style="white-space: normal; overflow-wrap: anywhere;">marlin</code> | <code style="white-space: normal; overflow-wrap: anywhere;">triton</code> | <code style="white-space: normal; overflow-wrap: anywhere;">torch</code></td>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">auto</code></td>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">W4A16 linear kernel backend: auto (prefer Marlin CUDA extension if available, else Triton), marlin, triton, or torch. <em>(advanced)</em></td>
+    </tr>
+    <tr>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">MARLIN_<wbr>DLL_<wbr>PATH</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">path</td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">—</td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">Optional explicit path to the prebuilt C-ABI Marlin shared library (lumine2_<wbr>marlin_<wbr>win64.dll /<wbr> liblumine2_<wbr>marlin.so). <em>(advanced)</em></td>
     </tr>
     <tr>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">DISABLE_<wbr>CUDA_<wbr>GRAPH</code></td>

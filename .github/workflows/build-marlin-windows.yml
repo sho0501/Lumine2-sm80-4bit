@@ -1,0 +1,80 @@
+name: Build Windows Marlin CUDA DLL
+
+on:
+  workflow_dispatch:
+    inputs:
+      arches:
+        description: "CUDA SM targets (comma-separated)"
+        required: false
+        default: "80,86,89,120"
+  push:
+    branches:
+      - "main"
+    paths:
+      - "server/sash/kernels/marlin_csrc/**"
+      - ".github/workflows/build-marlin-windows.yml"
+  pull_request:
+    paths:
+      - "server/sash/kernels/marlin_csrc/**"
+      - ".github/workflows/build-marlin-windows.yml"
+  release:
+    types:
+      - published
+
+jobs:
+  build-marlin-win64:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Configure MSVC x64 toolchain
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Install CUDA Toolkit 12.8
+        uses: Jimver/cuda-toolkit@v0.2.21
+        with:
+          cuda: "12.8.1"
+          sub-packages: '["nvcc_12.8", "cuda_cudart_12.8", "cuda_cccl_12.8"]'
+          method: "network"
+
+      - name: Build lumine2_marlin_win64.dll
+        shell: pwsh
+        run: |
+          $arches = "${{ github.event.inputs.arches }}"
+          if (-not $arches) { $arches = "80,86,89,120" }
+          python server/sash/kernels/marlin_csrc/build_marlin.py `
+            --output dist/lumine2_marlin_win64.dll `
+            --arches $arches
+          $hash = (Get-FileHash dist/lumine2_marlin_win64.dll -Algorithm SHA256).Hash.ToLower()
+          "$hash  lumine2_marlin_win64.dll" | Out-File -Encoding ascii dist/lumine2_marlin_win64.dll.sha256
+
+      - name: Verify C ABI exports and zero PyTorch/Python linkage
+        shell: cmd
+        run: |
+          dumpbin /exports dist\lumine2_marlin_win64.dll
+          dumpbin /dependents dist\lumine2_marlin_win64.dll
+          powershell -NoProfile -Command "$deps = (dumpbin /dependents dist\lumine2_marlin_win64.dll | Out-String); if ($deps -match 'python|torch|c10') { Write-Error 'Unexpected Python/PyTorch DLL dependency!'; exit 1 }; $exps = (dumpbin /exports dist\lumine2_marlin_win64.dll | Out-String); foreach ($sym in @('marlin_c_api_version','marlin_repack_gptq_int4','marlin_w4a16_gemm','marlin_recommended_workspace_bytes','marlin_last_error_string')) { if ($exps -notmatch $sym) { Write-Error ('Missing export: ' + $sym); exit 1 } }"
+
+      - name: Upload lumine2_marlin_win64.dll artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: lumine2-marlin-win64
+          path: |
+            dist/lumine2_marlin_win64.dll
+            dist/lumine2_marlin_win64.dll.sha256
+
+      - name: Attach DLL to GitHub Release on version tags
+        if: github.event_name == 'release' || startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/lumine2_marlin_win64.dll
+            dist/lumine2_marlin_win64.dll.sha256

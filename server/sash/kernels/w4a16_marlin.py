@@ -79,9 +79,23 @@ _LAST_MARLIN_PROBE_ERROR: str | None = None
 
 @lru_cache(maxsize=1)
 def _probe_external_marlin():
-    """Return (kind, ops_module) if a native BF16 Marlin CUDA kernel package is installed."""
+    """Return (kind, ops_module) prioritizing:
+    1) Prebuilt C-ABI Marlin shared library (ctypes DLL/.so)
+    2) Compiled PyTorch Marlin extensions (sgl_kernel / vllm / gptqmodel)
+    """
     global _LAST_MARLIN_PROBE_ERROR
     errors: list[str] = []
+    try:
+        from sash.kernels import marlin_c_loader
+        dll_ops = marlin_c_loader.load_marlin_library()
+        if dll_ops is not None:
+            _LAST_MARLIN_PROBE_ERROR = None
+            return ("marlin_dll", dll_ops)
+        dll_err = marlin_c_loader.get_last_dll_error()
+        if dll_err:
+            errors.append(f"marlin_dll: {dll_err}")
+    except Exception as exc:
+        errors.append(f"marlin_dll: {type(exc).__name__}: {exc}")
     try:
         import sgl_kernel  # type: ignore
         from sgl_kernel import scalar_type as _sgl_st  # type: ignore
@@ -1037,32 +1051,38 @@ class W4A16MarlinLinear:
         self._marlin_kind = kind
         dev = self.w_packed.device
         qweight_gptq = _nk_to_gptq_qweight(self.w_packed)
-        perm = torch.empty(0, dtype=torch.int32, device=dev)
-        self._marlin_w = ops.gptq_marlin_repack(
-            qweight_gptq, perm, self.in_features, self.out_features, 4
-        )
         scales_kn = self.w_scale.t().contiguous()
-        if hasattr(ops, "marlin_permute_scales"):
-            self._marlin_s = ops.marlin_permute_scales(
-                scales_kn, self.in_features, self.out_features, self.group_size
-            )
+        if kind == "marlin_dll":
+            self._marlin_w = ops.repack_gptq_int4(qweight_gptq, self.in_features, self.out_features)
+            self._marlin_s = scales_kn
+            self._marlin_ws = ops.get_shared_workspace(dev, max_m=32, max_n=self.out_features, max_k=self.in_features)
+            self._marlin_ops = ops
         else:
-            self._marlin_s = marlin_permute_scales(
-                scales_kn, self.in_features, self.out_features, self.group_size
+            perm = torch.empty(0, dtype=torch.int32, device=dev)
+            self._marlin_w = ops.gptq_marlin_repack(
+                qweight_gptq, perm, self.in_features, self.out_features, 4
             )
-        self._marlin_zp = torch.empty(0, dtype=torch.int32, device=dev)
-        self._marlin_g_idx = torch.empty(0, dtype=torch.int32, device=dev)
-        self._marlin_sort_idx = torch.empty(0, dtype=torch.int32, device=dev)
-        self._marlin_ws = torch.zeros(
-            max((self.out_features // 64) * 16, 4096), dtype=torch.int32, device=dev
-        )
-        if kind == "sgl_kernel":
-            if hasattr(ops, "scalar_type"):
-                st_mod = ops.scalar_type
+            if hasattr(ops, "marlin_permute_scales"):
+                self._marlin_s = ops.marlin_permute_scales(
+                    scales_kn, self.in_features, self.out_features, self.group_size
+                )
             else:
-                from sgl_kernel import scalar_type as st_mod  # type: ignore
-            self._marlin_qtype = st_mod.scalar_types.uint4b8
-        self._marlin_ops = ops
+                self._marlin_s = marlin_permute_scales(
+                    scales_kn, self.in_features, self.out_features, self.group_size
+                )
+            self._marlin_zp = torch.empty(0, dtype=torch.int32, device=dev)
+            self._marlin_g_idx = torch.empty(0, dtype=torch.int32, device=dev)
+            self._marlin_sort_idx = torch.empty(0, dtype=torch.int32, device=dev)
+            self._marlin_ws = torch.zeros(
+                max((self.out_features // 64) * 16, 4096), dtype=torch.int32, device=dev
+            )
+            if kind == "sgl_kernel":
+                if hasattr(ops, "scalar_type"):
+                    st_mod = ops.scalar_type
+                else:
+                    from sgl_kernel import scalar_type as st_mod  # type: ignore
+                self._marlin_qtype = st_mod.scalar_types.uint4b8
+            self._marlin_ops = ops
         if self._use_prefill_fp8 and self.out_features % 16 == 0 and self.in_features % 16 == 0:
             if self.zero_point == 8:
                 w_bf16 = unpack_int4_nk_to_bf16_fast(
@@ -1107,7 +1127,18 @@ class W4A16MarlinLinear:
             if self._prefill_fp8_w is not None and x2d.shape[0] >= 64:
                 x_fp8, sa = _fp8_quant_tensor_pad16(x2d)
                 return self.forward_fp8_tensor(x_fp8, sa, x2d.shape[0], orig)
-            if self._marlin_kind == "sgl_kernel":
+            if self._marlin_kind == "marlin_dll":
+                out = self._marlin_ops.gemm(
+                    x2d,
+                    self._marlin_w,
+                    self._marlin_s,
+                    self._marlin_ws,
+                    x2d.shape[0],
+                    self.out_features,
+                    self.in_features,
+                    self.group_size,
+                )
+            elif self._marlin_kind == "sgl_kernel":
                 out = self._marlin_ops.gptq_marlin_gemm(
                     a=x2d,
                     c=None,
