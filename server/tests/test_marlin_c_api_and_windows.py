@@ -382,6 +382,10 @@ class WindowsCompatTests(unittest.TestCase):
         self.assertIn("uv sync", text)
         self.assertIn("HF_HUB_DISABLE_XET=1", text)
         self.assertIn("KV_CACHE_DTYPE=fp8", text)
+        self.assertIn("MAX_LEN=16384", text)
+        self.assertIn("EMBED_TOKENS_CPU=1", text)
+        self.assertIn("curl.exe", text)
+        self.assertIn("releases/latest/download/lumine2_marlin_win64.dll", text)
         self.assertIn("sho0501/Lumine2-EN-W4A16", text)
         self.assertIn("lumine2_marlin_win64.dll", text)
 

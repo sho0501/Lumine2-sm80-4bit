@@ -9,7 +9,19 @@
 
 <p align="center"><strong>English</strong> · <a href="README.ja.md">日本語</a> · <a href="README.zh-CN.md">简体中文</a></p>
 
-This repository is an **SM80+ & 4-bit (W4A16) fork** of [LumineResearch/Lumine2](https://github.com/LumineResearch/Lumine2) (Apache-2.0). It preserves the official real-time serving engine (**SASH** two-timescale memory, **Action Grammar**, **MTP** speculative decoding, OpenAI-compatible API, and `/health`) while porting `server/sash/` to run on **NVIDIA Ampere / Ada GPUs** (Google Colab L4 / A100, RTX 30/40 series) without breaking upstream **SM90 (H100)** or **SM120 (RTX 5090)** FP8 paths.
+This repository is an **SM80+ & 4-bit (W4A16) fork** of [LumineResearch/Lumine2](https://github.com/LumineResearch/Lumine2) (Apache-2.0). It runs Lumine 2 in real time on consumer **RTX 30 / 40 series (including RTX 4070 12 GB on native Windows with zero local CUDA compilation)**, **Colab L4 (24 GB)**, and **A100**, while keeping upstream **SM90 (H100)** and **SM120 (RTX 5090)** FP8 paths intact.
+
+---
+
+## Verified Benchmark Comparison (720p Real-Time Loop)
+
+Measured with [`sho0501/Lumine2-EN-W4A16`](https://huggingface.co/sho0501/Lumine2-EN-W4A16) (`ultra-light` W4A16 checkpoint, `KV_CACHE_DTYPE=fp8`):
+
+| Configuration | Platform / Build | Warm Avg Latency | Decode / Notes | Peak VRAM |
+|---|---|---:|---|---:|
+| **RTX 4070 12 GB** *(Streaming FP8 Prefill + Marlin DLL)* | **Native Windows** (zero build) | **348.6 ms** *(best `328.9 ms`)* | `decode = 49.0 ms`, `MAX_LEN=16384` | **11.0 GB** *(`9.0 GB` w/ `EMBED_TOKENS_CPU=1`)* |
+| **Modal L4 24 GB** *(Resident FP8 Prefill + Marlin)* | Linux | **366.7 ms** *(P50 `368.3 ms`)* | `decode = 81.8 ms`, MTP `97%`, Action Grammar `100%` | **16.4 GB** |
+| **Official RTX 5090 D v2** *(Upstream FP8)* | Linux | **136 ms** | Upstream reference | **14.1 GB** |
 
 ---
 
@@ -19,71 +31,106 @@ This repository is an **SM80+ & 4-bit (W4A16) fork** of [LumineResearch/Lumine2]
 |---|---|---|---|---|
 | **SM80** | NVIDIA A100 (40 / 80 GB) | W4A16 (`group_size=128`) | FlashAttention-2 (`fa2`) | `bf16` (auto fallback if `fp8` requested) |
 | **SM86** | RTX 3070 / 3080 / 3090 | W4A16 (`group_size=128`) | FlashAttention-2 (`fa2`) | `bf16` (auto fallback if `fp8` requested) |
-| **SM89** | Colab L4 (24 GB), RTX 4070 / 4080 / 4090 | W4A16 (`group_size=128`) | FlashAttention-2 (`fa2`) | `bf16` default (`fp8` supported & recommended) |
+| **SM89** | Colab L4 (24 GB), RTX 4070 / 4080 / 4090 | W4A16 (`group_size=128`) | FlashAttention-2 / SDPA+Triton (Win) | `bf16` default (`fp8` supported & recommended) |
 | **SM90 / SM120** | H100, RTX 5090 *(upstream)* | FP8 (or W4A16) | FA3 (`sm90`) / FA2 (`sm120`) | `fp8` |
 
 ---
 
-## Verified Benchmark (NVIDIA L4 / SM89 / 720p / `KV_CACHE_DTYPE=fp8`)
+## Quick Start (End-to-End Server + Client)
 
-Measured on NVIDIA L4 (22.49 GB VRAM) running a 20-step 720p continuous inference loop with the [`sho0501/Lumine2-EN-W4A16`](https://huggingface.co/sho0501/Lumine2-EN-W4A16) `ultra-light` checkpoint:
+Pre-quantized 4-bit checkpoint: **[`sho0501/Lumine2-EN-W4A16`](https://huggingface.co/sho0501/Lumine2-EN-W4A16)** (~6.1 GB total weights on disk).
 
-- **Warm Avg Latency:** **366.74 ms** (Step 2–8: `342.4–355.0 ms` | **P50:** `368.34 ms` | **P95:** `389.28 ms` | **GPU Wall:** `352.54 ms`)
-- **Stage Breakdown:** `vit` **73.52 ms** + `llm_prefill` **197.21 ms** + `decode` **81.81 ms** (MTP `accept_rate`: **0.97**)
-- **Peak VRAM:** **16.39 GB / 22.49 GB** *(on `< 20 GB` GPUs such as RTX 3070/3080/4070/4080, `W4A16_PREFILL_FP8=auto` automatically disables the cached prefill FP8 weights and runs at **~10.4 GB** VRAM)*
-- **Action Grammar Compliance:** **20/20 (100.0%)**
+### Step 1: Start Server on Native Windows (Shortest — 3 Lines)
+
+**No Visual Studio or CUDA Toolkit required.** Install [`uv`](https://docs.astral.sh/uv/) if not already installed, then run:
+
+```bat
+git clone https://github.com/sho0501/Lumine2-sm80-4bit.git
+cd Lumine2-sm80-4bit\server
+start_windows.bat
+```
+
+What `start_windows.bat` does automatically:
+1. Creates `.venv` (Python 3.11) via `uv` and syncs CUDA 12.6 + `triton-windows` dependencies.
+2. Downloads the prebuilt C-ABI Marlin kernel (`lumine2_marlin_win64.dll` + SHA-256 verification) from GitHub Releases without needing login or `gh`.
+3. Downloads [`sho0501/Lumine2-EN-W4A16`](https://huggingface.co/sho0501/Lumine2-EN-W4A16) and starts the server at `http://127.0.0.1:8000` with `MAX_LEN=16384`, `KV_CACHE_DTYPE=fp8`, and `W4A16_PREFILL_FP8=auto` (`streaming` 1-layer FP8 scratch on 12 GB GPUs).
+
+> **Co-running a game on a 12 GB GPU?** Set `EMBED_TOKENS_CPU=1` before launching to drop Peak VRAM from **11.0 GB** to **~9.0 GB**:
+> ```bat
+> set EMBED_TOKENS_CPU=1
+> start_windows.bat
+> ```
+
+<details>
+<summary>Alternative Server Setups: Google Colab (L4/A100), Local Linux/WSL2, and Quantizing Base Weights</summary>
+
+#### Google Colab (L4 / A100)
+Open and run [`colab/test_lumine2_sm80_colab.ipynb`](colab/test_lumine2_sm80_colab.ipynb): installs Python 3.12 via `uv` + prebuilt wheels, downloads `sho0501/Lumine2-EN-W4A16`, launches `server/start.sh`, verifies `/health`, and optionally opens a `cloudflared` tunnel.
+
+#### Local Linux / WSL2 (RTX 30 / 40 / A100)
+```bash
+git clone https://github.com/sho0501/Lumine2-sm80-4bit.git
+cd Lumine2-sm80-4bit
+hf download sho0501/Lumine2-EN-W4A16 --local-dir ~/models/Lumine2-EN-W4A16
+python colab/install_sm80_deps.py --server-dir server --venv-dir server/.venv --python-version 3.12 --wheel-cache-dir ""
+cd server
+MODEL_PATH=~/models/Lumine2-EN-W4A16 KV_CACHE_DTYPE=fp8 MAX_LEN=32768 bash start.sh --port 8000 --idle-reset-secs 3600
+```
+
+#### Quantize Base Weights Yourself (Colab)
+To quantize `LumineResearch/Lumine2-EN` or `LumineResearch/Lumine2` into W4A16 yourself, run [`colab/quantize_lumine2_w4a16.ipynb`](colab/quantize_lumine2_w4a16.ipynb) (backed by [`colab/quantize_lumine2_w4a16.py`](colab/quantize_lumine2_w4a16.py)).
+
+</details>
+
+### Step 2: Recommended Client Setup (for 350–400 ms GPUs like RTX 4070 / L4)
+
+Install the Windows client once from PowerShell:
+
+```powershell
+cd Lumine2-sm80-4bit\client
+powershell -ExecutionPolicy Bypass -File .\install.ps1
+```
+
+On **350–400 ms class GPUs** (RTX 4070 ~349 ms, Modal L4 ~367 ms), a default 200 ms action batch finishes executing before the next prediction arrives, causing periodic stop-and-go pauses. Matching execution pacing to inference speed (**~1/2x speed via `--time-scale 1.8`–`2.0`**) lets the next inference arrive cleanly inside the batch boundary so movement and camera motion stay continuous.
+
+**Recommended launch command (Windowed game + RTX 4070 / L4):**
+
+```powershell
+cd Lumine2-sm80-4bit\client
+$env:MODEL_API_URL="http://127.0.0.1:8000/v1/chat/completions"
+.\.venv\Scripts\python.exe run.py `
+  --process-name "GenshinImpact.exe" `
+  --game "genshin_impact_cn" `
+  --instruction "Explore nearby area" `
+  --crop-window `
+  --time-scale 1.8 `
+  --mouse-scale auto `
+  --start-delay 5 `
+  --max-steps 0
+```
+
+Key client options built into this fork:
+- **`--time-scale 1.8` (recommended `1.8`–`2.0` on 350–400 ms GPUs):** Scales each 33.3 ms slice duration (~360–400 ms per 6-slice batch) so inference pipelines overlap smoothly.
+- **`--crop-window` + `--process-name`:** Captures only the target game's client area (`GetClientRect` + `ClientToScreen`, DPI-aware) and resizes to 720p—side terminals/prompts stay hidden from the AI.
+- **`--mouse-scale auto` (default):** Automatically scales 1920×1080-normalized `(dx, dy)` mouse deltas to the captured window size (`win_w/1920`, `win_h/1080`) using a sub-pixel residual accumulator (`MouseScaler`); pass a float like `--mouse-scale 0.6` to tune sensitivity manually.
+- **Smooth Handoff & 80–120 Hz Mouse Sub-Frame Interpolation (enabled by default):**
+  - `LUMINE_SMOOTH_HANDOFF=1`: Keeps held movement keys (`WASD`, etc.) pressed during a batch-proportional grace window (`clamp(0.1, 0.8, batch_s * 0.85)`) instead of releasing keys between batches (`0` to revert).
+  - `LUMINE_MOUSE_INTERP_HZ=100.0`: Subdivides per-slice mouse deltas into ~100 Hz micro-steps with exact error diffusion and `winmm` + waitable-timer pacing.
+  - Mouse inertia decay bridges brief batch waits smoothly (disable with `--no-mouse-inertia` or `LUMINE_MOUSE_INERTIA=0`).
+
+Stop the agent immediately at any time with **Ctrl+F12** or **Ctrl+C**.
 
 ---
 
 ## Key Changes from Upstream (`LumineResearch/Lumine2`)
 
-1. **Architecture Profiles (`server/sash/kernels/arch_profile.py`)**
-   - Added `sm80`, `sm86`, and `sm89` profiles using FlashAttention-2 (`fa2`) and safely disabling SM90/SM120-only Hopper/Blackwell kernel flags (`fused_fp8_decode`, `vit_fp8_opt`, `unified_decode_graph`).
-   - Added `KV_CACHE_DTYPE=auto` (default `bf16` on SM80/SM86/SM89, `fp8` on SM90/SM120) and automatic fallback to `bf16` on SM80/SM86 when `fp8` KV cache is requested without hardware FP8 support.
-2. **W4A16 Marlin + Hybrid FP8 Prefill & Fused Triton Kernels (`server/sash/kernels/w4a16_marlin.py`, `paged_kv.py`, `engine.py`)**
-   - Auto-detects `quant_config.json` (`WEIGHT_QUANT=auto`) and loads 4-bit LLM layers via `W4A16MarlinLinear` using native CUDA **Marlin** (`sgl-kernel==0.3.14.post1+cu128` + `libnuma1`), with built-in Triton and PyTorch fallbacks.
-   - **Hybrid FP8 Prefill (`W4A16_PREFILL_FP8=auto`):** On SM89+ GPUs with `>= 20 GB` VRAM, caches per-tensor FP8 weights at load time and executes large-M prefill (`M >= 64`) on tensor-wise `torch._scaled_mm(..., use_fast_accum=True)` while keeping 4-bit **Marlin** for speculative decode (`M < 64`).
-   - **Pad-16 Fused Triton Epilogues (<= 99 KB SMEM):** Zero-loss Triton fusion for Residual+GemmaRMSNorm+FP8 (`gemma_rms_norm_fp8_tensor_pad16` / `fused_add_gemma_rms_norm_fp8_tensor_pad16`), `silu(gate)*up`+FP8 (`fused_silu_mul_fp8_tensor_pad16`), `sigmoid*out`+FP8 (`fused_sigmoid_mul_fp8_tensor_pad16`), GDN Gated RMSNorm+FP8 (`fused_rms_norm_gated_fp8_tensor_pad16`), and fused `W8A16Linear` INT8 Triton GEMV for `lm_head`.
-   - **SM89 Hardware FP8 ViT & FP8 MTP Prefill:** `VIT_WEIGHT_DTYPE=auto` selects `_scaled_mm` FP8 ViT on SM89+ (`bf16`/`w8a16` fallback elsewhere), and MTP prefill runs in FP8 without affecting target model output.
-   - **SM89 Paged-KV 1-Pass Append & Gather (`paged_kv.py` / `kv_backend.py`):** `paged_append_kv_bf16_to_fp8` and `paged_gather_kv_fp8_to_bf16` convert K/V in registers in a single pass without intermediate index or FP8 buffers.
-   - **Automatic VRAM Scaling (`EMBED_TOKENS_CPU=auto`):** Keeps `embed_tokens` on GPU with CUDA graphs enabled on `>= 10 GB` VRAM GPUs; offloads `embed_tokens` to pinned CPU RAM (`DISABLE_CUDA_GRAPH=1`) on `< 10 GB` GPUs (~1.5–2 GB VRAM saved).
-3. **CUDA 12.8 / Python 3.12 Fast Setup (`colab/install_sm80_deps.py`)**
-   - Creates an isolated **Python 3.12 `uv venv`** (`server/.venv`) with constraints-locked PyTorch (`2.8.0+cu128`), `triton==3.7.0`, `libnuma1` check/install, and pinned pre-built `cp312` `.whl` binaries (`causal-conv1d`, `flash-attn`, and ABI-matched `sgl-kernel==0.3.14.post1+cu128`), with GPU SM80+ preflight and Google Drive wheel caching.
-
----
-
-## Quick Start
-
-Pre-quantized 4-bit `ultra-light` checkpoint: **[`sho0501/Lumine2-EN-W4A16`](https://huggingface.co/sho0501/Lumine2-EN-W4A16)** (~6.1 GB total weights on disk; ready to run without re-quantizing).
-
-### Option A: Google Colab (L4 / A100)
-
-Open and run [`colab/test_lumine2_sm80_colab.ipynb`](colab/test_lumine2_sm80_colab.ipynb) (English):
-1. Creates `/content/Lumine2/server/.venv` (Python 3.12 via `uv`), installs `libnuma1` + pinned `causal-conv1d` / `flash-attn` / `sgl-kernel` prebuilt wheels (with Google Drive wheel cache).
-2. Downloads [`sho0501/Lumine2-EN-W4A16`](https://huggingface.co/sho0501/Lumine2-EN-W4A16) from Hugging Face Hub by default.
-3. Runs `.venv/bin/python -m sash.check_install --smoke`, starts `server/start.sh` (`KV_CACHE_DTYPE=fp8`, `W4A16_BACKEND=auto`, `EMBED_TOKENS_CPU=auto` by default), verifies `/health`, and runs a 20-step 720p inference benchmark.
-4. Optionally launches `cloudflared` on port `8000` so the Windows client (`client/run.py`) can connect directly.
-
-### Option B: Local Linux / WSL2 (RTX 30 / 40 / A100)
-
-```bash
-git clone https://github.com/sho0501/Lumine2-sm80-4bit.git
-cd Lumine2-sm80-4bit
-
-# Download pre-quantized 4-bit ultra-light weights
-hf download sho0501/Lumine2-EN-W4A16 --local-dir ~/models/Lumine2-EN-W4A16
-
-# Fast setup into server/.venv (Python 3.12 via uv + libnuma1 + prebuilt cp312 wheels)
-python colab/install_sm80_deps.py --server-dir server --venv-dir server/.venv --python-version 3.12 --wheel-cache-dir ""
-
-# Start server (L4 / RTX 4090: KV_CACHE_DTYPE=fp8 gives fastest speed; <10 GB GPUs auto-offload embed_tokens)
-cd server
-MODEL_PATH=~/models/Lumine2-EN-W4A16 KV_CACHE_DTYPE=fp8 MAX_LEN=32768 bash start.sh --port 8000 --idle-reset-secs 3600
-```
-
-### Option C: Quantize Base Weights Yourself (Colab)
-
-To convert `LumineResearch/Lumine2-EN` or `LumineResearch/Lumine2` into a W4A16 checkpoint yourself on Colab L4 / A100 (`ultra-light` GPTQ + W8A16 ViT/lm_head/embed or AWQ/edge protection), run [`colab/quantize_lumine2_w4a16.ipynb`](colab/quantize_lumine2_w4a16.ipynb) (backed by [`colab/quantize_lumine2_w4a16.py`](colab/quantize_lumine2_w4a16.py)).
+1. **Architecture Profiles (`server/sash/kernels/arch_profile.py`):** Added `sm80` / `sm86` / `sm89` profiles and `KV_CACHE_DTYPE=auto` with safe SM80/SM86 `bf16` fallback.
+2. **PyTorch-Independent Native Windows Marlin DLL (`server/sash/kernels/marlin_csrc/`, `marlin_c_loader.py`):** Exports a pure `extern "C"` W4A16 Marlin GEMM + repacker loaded via `ctypes` (`lumine2_marlin_win64.dll`), fully CUDA Graph compatible with zero local Visual Studio / CUDA Toolkit installation.
+3. **Streaming 1-Layer FP8 Prefill (`server/sash/kernels/w4a16_stream_fp8.py`, `w4a16_marlin.py`):**
+   - On `>= 20 GB` SM89+ GPUs (L4 / RTX 4090), caches resident FP8 weights for large-M prefill (`M >= 64`).
+   - On `< 20 GB` SM89+ GPUs (RTX 4070 12 GB), `W4A16_PREFILL_FP8=auto` automatically selects `streaming`: unpacks Marlin INT4 weights on the fly via Triton into a single shared ~1-layer FP8 scratch (~96 MB) and runs `torch._scaled_mm` Tensor Cores without resident VRAM growth.
+4. **Windows CUDA-Graph-Safe Triton Split-K GQA, Optimized SDPA, & Row-wise `_scaled_mm` Fallback (`attention_backend.py`, `vit_fp8.py`, `fp8_fallback.py`):** Eliminates `.tolist()` host syncs during graph capture, auto-benchmarks fastest PyTorch SDPA backend, and removes in-kernel `del` constructs for Triton 3.9 (`triton-windows`).
+5. **Client Real-Time Pacing & Window Capture (`client/lumine2_client/`):** Added `--crop-window`, `--time-scale`, `--mouse-scale`, batch-proportional smooth key handoff, 100 Hz mouse interpolation, and inertia decay.
 
 ---
 
@@ -93,13 +140,12 @@ To convert `LumineResearch/Lumine2-EN` or `LumineResearch/Lumine2` into a W4A16 
 |---|---:|---|
 | `WEIGHT_QUANT` | `auto` | `auto` (detect `quant_config.json` -> `w4a16`, else `fp8`), `fp8`, or `w4a16` |
 | `W4A16_BACKEND` | `auto` | `auto` (prefer native CUDA `marlin`, else `triton` / `torch`), `marlin`, `triton`, or `torch` |
-| `W4A16_PREFILL_FP8` | `auto` | `auto` (ON for `>= 20 GB` SM89+ GPUs: tensor-wise `_scaled_mm` prefill + Marlin decode), `1`, or `0` |
+| `W4A16_PREFILL_FP8` | `auto` | `auto` (`resident` on SM89+ `>= 20 GB`; `streaming` 1-layer scratch on `< 20 GB`), `streaming`, `1`, or `0` |
+| `W4A16_STREAM_FP8_MIN_M` | `256` | Minimum prefill tokens `M` to trigger streaming FP8 (below uses Marlin W4A16) |
 | `VIT_WEIGHT_DTYPE` | `auto` | `auto` (`fp8` on SM89+, else `bf16` on `>= 14 GB` / `w8a16` on `<= 12 GB`), `fp8`, `bf16`, or `w8a16` |
-| `KV_CACHE_DTYPE` | `auto` | `auto` (`fp8` on SM90/SM120, `bf16` on SM80/SM86/SM89), `fp8` (recommended on SM89; auto-fallback on SM80/SM86), or `bf16` |
-| `EMBED_TOKENS_CPU` | `auto` | `auto` (CPU offload + eager when VRAM `< 10 GB`; GPU + CUDA Graph ON when `>= 10 GB`), `1`, or `0` |
-| `DISABLE_CUDA_GRAPH` | `0` | Set `1` to disable ViT/decode/MTP CUDA graph capture |
-| `MAX_LEN` | `131072` | KV cache capacity in tokens (use `32768` or `65536` on 12–24 GB VRAM GPUs) |
-| `PREFILL_PROFILE` | `0` | Set `1` to emit zero-sync per-stage W4A16 prefill CUDA event timings in `_timing.prefill_profile` |
+| `KV_CACHE_DTYPE` | `auto` | `auto` (`fp8` on SM90/SM120, `bf16` on SM80/SM86/SM89), `fp8` (recommended on SM89), or `bf16` |
+| `EMBED_TOKENS_CPU` | `auto` | `auto` (CPU offload + eager when VRAM `< 10 GB`; GPU + CUDA Graph when `>= 10 GB`), `1` (~9 GB on 4070), or `0` |
+| `MAX_LEN` | `131072` | KV cache capacity (`start_windows.bat` defaults to `16384` for 12 GB GPUs) |
 
 ---
 
@@ -107,7 +153,7 @@ To convert `LumineResearch/Lumine2-EN` or `LumineResearch/Lumine2` into a W4A16 
 
 - Porting notes & architecture audit: [`PORTING_NOTES.md`](PORTING_NOTES.md)
 - Server overview & full configuration: [`server/README.md`](server/README.md) · [`server/docs/CONFIGURATION.md`](server/docs/CONFIGURATION.md)
-- Windows client setup: [`client/README.md`](client/README.md) · [`client/docs/INSTALL.md`](client/docs/INSTALL.md)
+- Windows client setup & detailed options: [`client/README.md`](client/README.md) · [`client/docs/INSTALL.md`](client/docs/INSTALL.md)
 
 ## Credits & License
 

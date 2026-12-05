@@ -1,0 +1,83 @@
+---
+license: apache-2.0
+base_model:
+- LumineResearch/Lumine2-EN
+datasets:
+- LumineResearch/Lumine2-data
+pipeline_tag: image-text-to-text
+tags:
+- keyboard-and-mouse
+- game-agent
+- w4a16
+- marlin
+- sm80
+- sm86
+- sm89
+- rtx-4070
+- windows
+---
+
+# Lumine2-EN-W4A16 (SM80+ / Native Windows 4-bit Checkpoint)
+
+Pre-quantized **4-bit W4A16 (`ultra-light`)** checkpoint of [LumineResearch/Lumine2-EN](https://huggingface.co/LumineResearch/Lumine2-EN) (~6.1 GB total weights on disk), built for real-time game-playing inference on **NVIDIA Ampere / Ada GPUs** (RTX 30 / 40 series, Colab L4, A100) including **Native Windows without Visual Studio or CUDA Toolkit compilation**.
+
+- **Runtime Repository:** [sho0501/Lumine2-sm80-4bit](https://github.com/sho0501/Lumine2-sm80-4bit)
+- **Quantization Format:** GPTQ symmetric INT4 (`group_size=128`) for LLM linear layers via CUDA **Marlin** + Streaming/Resident FP8 Prefill; W8A16 for ViT, `embed_tokens`, and `lm_head`.
+
+## Verified Benchmark Comparison (720p Continuous Loop)
+
+| Configuration | Platform / Build | Warm Avg Latency | Notes | Peak VRAM |
+|---|---|---:|---|---:|
+| **RTX 4070 12 GB** *(Streaming FP8 Prefill + Marlin DLL)* | **Native Windows** (zero build) | **348.6 ms** *(best `328.9 ms`)* | `decode = 49.0 ms`, `MAX_LEN=16384` | **11.0 GB** *(`9.0 GB` w/ `EMBED_TOKENS_CPU=1`)* |
+| **Modal L4 24 GB** *(Resident FP8 Prefill + Marlin)* | Linux | **366.7 ms** *(P50 `368.3 ms`)* | `decode = 81.8 ms`, MTP `97%`, Action Grammar `100%` | **16.4 GB** |
+| **Official RTX 5090 D v2** *(Upstream FP8)* | Linux | **136 ms** | Official baseline | **14.1 GB** |
+
+## Quick Start: Native Windows Server (3 Lines, Zero Build)
+
+Requires [`uv`](https://docs.astral.sh/uv/) (no Visual Studio or CUDA Toolkit needed). `start_windows.bat` automatically installs Python 3.11 + CUDA 12.6 dependencies, fetches the prebuilt `lumine2_marlin_win64.dll`, downloads this checkpoint, and starts at `http://127.0.0.1:8000` (`MAX_LEN=16384`):
+
+```bat
+git clone https://github.com/sho0501/Lumine2-sm80-4bit.git
+cd Lumine2-sm80-4bit\server
+start_windows.bat
+```
+
+*(When co-running a game on a 12 GB GPU, run `set EMBED_TOKENS_CPU=1` before `start_windows.bat` to lower Peak VRAM to **~9.0 GB**.)*
+
+<details>
+<summary>Linux / WSL2 &amp; Google Colab</summary>
+
+- **Google Colab (L4 / A100):** Open [`colab/test_lumine2_sm80_colab.ipynb`](https://github.com/sho0501/Lumine2-sm80-4bit/blob/main/colab/test_lumine2_sm80_colab.ipynb).
+- **Linux / WSL2:**
+  ```bash
+  git clone https://github.com/sho0501/Lumine2-sm80-4bit.git && cd Lumine2-sm80-4bit
+  hf download sho0501/Lumine2-EN-W4A16 --local-dir ~/models/Lumine2-EN-W4A16
+  python colab/install_sm80_deps.py --server-dir server --venv-dir server/.venv --python-version 3.12 --wheel-cache-dir ""
+  cd server && MODEL_PATH=~/models/Lumine2-EN-W4A16 KV_CACHE_DTYPE=fp8 MAX_LEN=32768 bash start.sh --port 8000 --idle-reset-secs 3600
+  ```
+
+</details>
+
+## Recommended Windows Client Settings (RTX 4070 / L4)
+
+For ~350–370 ms GPUs, set `--time-scale 1.8` to match batch playback speed (~1/2x) with inference latency so movement and camera motion stay smooth without batch-boundary pauses, and pair `--crop-window` with `--mouse-scale auto` when running windowed:
+
+```powershell
+cd Lumine2-sm80-4bit\client
+powershell -ExecutionPolicy Bypass -File .\install.ps1
+$env:MODEL_API_URL="http://127.0.0.1:8000/v1/chat/completions"
+.\.venv\Scripts\python.exe run.py `
+  --process-name "GenshinImpact.exe" `
+  --game "genshin_impact_cn" `
+  --instruction "Explore nearby area" `
+  --crop-window `
+  --time-scale 1.8 `
+  --mouse-scale auto `
+  --start-delay 5 `
+  --max-steps 0
+```
+
+## License & Citation
+
+- **License:** Apache-2.0 (inherited from [LumineResearch/Lumine2-EN](https://huggingface.co/LumineResearch/Lumine2-EN))
+- **Paper:** [Lumine 2 Technical Report](https://arxiv.org/abs/2612.02332)

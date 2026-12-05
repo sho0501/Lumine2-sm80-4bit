@@ -9,7 +9,19 @@
 
 <p align="center"><a href="README.md">English</a> · <strong>日本語</strong> · <a href="README.zh-CN.md">简体中文</a></p>
 
-このリポジトリは [LumineResearch/Lumine2](https://github.com/LumineResearch/Lumine2)（Apache-2.0）の **SM80+ & 4-bit (W4A16) 対応フォーク** です。公式のリアルタイム推論エンジン（**SASH** 2段階メモリ、**Action Grammar**、**MTP** 先読み、OpenAI 互換 API、`/health`）を維持したまま、**NVIDIA Ampere / Ada GPU**（Google Colab L4 / A100、RTX 30 / 40 シリーズ）上で動作するように `server/sash/` を移植しています。既存の **SM90 (H100)**・**SM120 (RTX 5090)** 向け FP8 パスもそのまま維持しています。
+このリポジトリは [LumineResearch/Lumine2](https://github.com/LumineResearch/Lumine2)（Apache-2.0）の **SM80+ & 4-bit (W4A16) 対応フォーク** です。Visual Studio や CUDA Toolkit のローカルビルド不要で **Windows ネイティブの RTX 4070（12 GB）**・**Colab / Modal L4（24 GB）**・**RTX 30 シリーズ / A100** 上でリアルタイム動作し、既存の **SM90 (H100)**・**SM120 (RTX 5090)** 向け FP8 パスもそのまま維持しています。
+
+---
+
+## 実測ベンチマーク比較（720p 連続推論ループ）
+
+事前量子化モデル [`sho0501/Lumine2-EN-W4A16`](https://huggingface.co/sho0501/Lumine2-EN-W4A16)（`ultra-light` W4A16、`KV_CACHE_DTYPE=fp8`）での実測値：
+
+| 環境・構成 | OS / ビルド要件 | Warm Avg 遅延 | Decode / 内訳・精度 | Peak VRAM |
+|---|---|---:|---|---:|
+| **RTX 4070 12 GB** *（Streaming FP8 Prefill + Marlin DLL）* | **Native Windows**（ビルド不要） | **348.6 ms** *（最速 `328.9 ms`）* | `decode = 49.0 ms`, `MAX_LEN=16384` | **11.0 GB** *（`EMBED_TOKENS_CPU=1` 時 `9.0 GB`）* |
+| **Modal L4 24 GB** *（Resident FP8 Prefill + Marlin）* | Linux | **366.7 ms** *（P50 `368.3 ms`）* | `decode = 81.8 ms`, MTP 採択率 `97%`, Action Grammar `100%` | **16.4 GB** |
+| **公式 RTX 5090 D v2** *（上流 FP8）* | Linux | **136 ms** | 公式ベースライン | **14.1 GB** |
 
 ---
 
@@ -19,70 +31,105 @@
 |---|---|---|---|---|
 | **SM80** | NVIDIA A100 (40 / 80 GB) | W4A16 (`group_size=128`) | FlashAttention-2 (`fa2`) | `bf16`（`fp8` 指定時は自動フォールバック） |
 | **SM86** | RTX 3070 / 3080 / 3090 | W4A16 (`group_size=128`) | FlashAttention-2 (`fa2`) | `bf16`（`fp8` 指定時は自動フォールバック） |
-| **SM89** | Colab L4 (24 GB)、RTX 4070 / 4080 / 4090 | W4A16 (`group_size=128`) | FlashAttention-2 (`fa2`) | 既定 `bf16`（`fp8` 対応・推奨） |
+| **SM89** | Colab L4 (24 GB)、RTX 4070 / 4080 / 4090 | W4A16 (`group_size=128`) | FlashAttention-2 / SDPA+Triton (Win) | 既定 `bf16`（`fp8` 対応・推奨） |
 | **SM90 / SM120** | H100、RTX 5090 *（上流互換維持）* | FP8（または W4A16） | FA3 (`sm90`) / FA2 (`sm120`) | `fp8` |
 
 ---
 
-## 実測ベンチマーク（NVIDIA L4 / SM89 / 720p / `KV_CACHE_DTYPE=fp8`）
+## クイックスタート（サーバー＋クライアント一気通貫ガイド）
 
-[`sho0501/Lumine2-EN-W4A16`](https://huggingface.co/sho0501/Lumine2-EN-W4A16)（`ultra-light` チェックポイント）を用い、NVIDIA L4（22.49 GB VRAM）上で 720p 連続 20 ステップ推論を実行した実測値です：
+事前量子化済み 4-bit チェックポイント：**[`sho0501/Lumine2-EN-W4A16`](https://huggingface.co/sho0501/Lumine2-EN-W4A16)**（ディスク容量 約 6.1 GB、再量子化不要）
 
-- **Warm Avg 遅延:** **366.74 ms**（Step 2〜8: `342.4–355.0 ms` / **P50:** `368.34 ms` / **P95:** `389.28 ms` / **GPU Wall:** `352.54 ms`）
-- **ステージ内訳:** `vit` **73.52 ms** + `llm_prefill` **197.21 ms** + `decode` **81.81 ms**（MTP `accept_rate`: **0.97**）
-- **Peak VRAM:** **16.39 GB / 22.49 GB**（*20 GB 未満の GPU では `W4A16_PREFILL_FP8=auto` が自動的にオフとなり、**約 10.4 GB** で動作*）
-- **Action Grammar 準拠率:** **20/20 (100.0%)**
+### 1. サーバー最短手順（Native Windows — 3 行で起動）
+
+**Visual Studio / CUDA Toolkit のインストールは一切不要です。** [`uv`](https://docs.astral.sh/uv/) を導入後、コマンドプロンプトから以下 3 行を実行してください：
+
+```bat
+git clone https://github.com/sho0501/Lumine2-sm80-4bit.git
+cd Lumine2-sm80-4bit\server
+start_windows.bat
+```
+
+`start_windows.bat` が以下を自動で行います：
+1. `uv` で Python 3.11 仮想環境（`.venv`）と CUDA 12.6 + `triton-windows` 依存関係を構築。
+2. ビルド済み C-ABI Marlin カーネル（`lumine2_marlin_win64.dll`）を GitHub Releases からログイン不要で自動ダウンロード＆SHA-256 検証。
+3. [`sho0501/Lumine2-EN-W4A16`](https://huggingface.co/sho0501/Lumine2-EN-W4A16) を自動取得し、`MAX_LEN=16384`・`KV_CACHE_DTYPE=fp8`・Streaming 1-Layer FP8 Prefill（`W4A16_PREFILL_FP8=auto`）で `http://127.0.0.1:8000` に起動。
+
+> **12 GB GPU でゲームと同時起動する場合:** 起動前に `EMBED_TOKENS_CPU=1` を指定すると Peak VRAM を **11.0 GB → 約 9.0 GB** に抑えられます：
+> ```bat
+> set EMBED_TOKENS_CPU=1
+> start_windows.bat
+> ```
+
+<details>
+<summary>その他のサーバー導入方法: Google Colab（L4 / A100）・Linux / WSL2・独自 4-bit 量子化</summary>
+
+#### Google Colab（L4 / A100）
+[`colab/test_lumine2_sm80_colab.ipynb`](colab/test_lumine2_sm80_colab.ipynb) を上から実行するだけで、`server/.venv` 構築・モデル取得・`/health` 確認・720p ベンチマーク・任意で `cloudflared` トンネル起動まで完了します。
+
+#### ローカル Linux / WSL2（RTX 30 / 40 / A100）
+```bash
+git clone https://github.com/sho0501/Lumine2-sm80-4bit.git
+cd Lumine2-sm80-4bit
+hf download sho0501/Lumine2-EN-W4A16 --local-dir ~/models/Lumine2-EN-W4A16
+python colab/install_sm80_deps.py --server-dir server --venv-dir server/.venv --python-version 3.12 --wheel-cache-dir ""
+cd server
+MODEL_PATH=~/models/Lumine2-EN-W4A16 KV_CACHE_DTYPE=fp8 MAX_LEN=32768 bash start.sh --port 8000 --idle-reset-secs 3600
+```
+
+#### 元モデルから 4-bit 量子化を行う場合（Colab）
+[`colab/quantize_lumine2_w4a16.ipynb`](colab/quantize_lumine2_w4a16.ipynb)（スクリプト本体: [`colab/quantize_lumine2_w4a16.py`](colab/quantize_lumine2_w4a16.py)）を実行してください。
+
+</details>
+
+### 2. クライアント推奨設定（350〜400 ms 級 GPU 向け: RTX 4070 / L4）
+
+初回のみ Windows PowerShell でクライアント環境をインストールします：
+
+```powershell
+cd Lumine2-sm80-4bit\client
+powershell -ExecutionPolicy Bypass -File .\install.ps1
+```
+
+RTX 4070（~349 ms）や L4（~367 ms）では、既定の 1 バッチ再生時間（200 ms）より推論が少し長いため、そのままではバッチ境界ごとに一瞬停止します。クライアント側で処理レートを **約 1/2 速（`--time-scale 1.8`〜`2.0`）** に合わせるだけで、次の推論応答が再生完了前に届くようになり、継ぎ目の停止を抑えて滑らかに操作できます。
+
+**推奨起動コマンド例（ウィンドウモードのゲーム＋RTX 4070 / L4 サーバー）：**
+
+```powershell
+cd Lumine2-sm80-4bit\client
+$env:MODEL_API_URL="http://127.0.0.1:8000/v1/chat/completions"
+.\.venv\Scripts\python.exe run.py `
+  --process-name "GenshinImpact.exe" `
+  --game "genshin_impact_cn" `
+  --instruction "Explore nearby area" `
+  --crop-window `
+  --time-scale 1.8 `
+  --mouse-scale auto `
+  --start-delay 5 `
+  --max-steps 0
+```
+
+本フォークで追加された主なクライアント機能：
+- **`--time-scale 1.8`（350〜400 ms 級 GPU は `1.8`〜`2.0` 推奨）:** 1 スライス（既定 33.3 ms）をスケーリングし、1 バッチ 360〜400 ms に揃えて推論待ちによる停止を防止します。
+- **`--crop-window` ＋ `--process-name`:** 対象ゲームウィンドウのクライアント領域（`GetClientRect` + `ClientToScreen`、マルチモニター・DPI 対応）だけを切り抜いて 720p リサイズし、横のコマンドプロンプト等を AI に見せないようにします。
+- **`--mouse-scale auto`（既定）:** `--crop-window` 時に 1920×1080 基準のマウス移動量をウィンドウ解像度比（`win_w/1920`, `win_h/1080`）へ自動補正し、浮動小数点の残差アキュムレータで微小エイムも保持します（例 `--mouse-scale 0.6` で手動調整も可）。
+- **スムーズハンドオフ & 高頻度マウス補間（既定有効）:**
+  - `LUMINE_SMOOTH_HANDOFF=1`: バッチ境界のグレース待機中（`clamp(0.1, 0.8, batch_s * 0.85)`）に WASD 等のホールドキーを離さず維持します（`0` で無効化）。
+  - `LUMINE_MOUSE_INTERP_HZ=100.0`: 1 スライスのマウス移動を 80〜120 Hz に誤差拡散分割して滑らかに送信し、バッチ境界では減衰慣性で繋ぎます（`--no-mouse-inertia` / `LUMINE_MOUSE_INERTIA=0` で慣性無効化）。
+
+停止したいときは **Ctrl+F12** または **Ctrl+C** で即座に全キー解放して終了できます。
 
 ---
 
 ## 公式リポジトリ（`LumineResearch/Lumine2`）からの主な変更点
 
-1. **アーキテクチャプロファイル拡張（`server/sash/kernels/arch_profile.py`）**
-   - `sm80` / `sm86` / `sm89` を追加し、FlashAttention-2（`fa2`）を使うとともに SM90/SM120 専用の Hopper/Blackwell フラグ（`fused_fp8_decode`、`vit_fp8_opt`、`unified_decode_graph`）を安全に無効化しました。
-   - `KV_CACHE_DTYPE=auto`（SM80/SM86/SM89 では既定 `bf16`、SM90/SM120 では既定 `fp8`）を追加し、ハードウェア FP8 非対応の SM80/SM86 では `fp8` 指定時にも `bf16` へ自動フォールバックします。
-2. **W4A16 Marlin + Hybrid FP8 Prefill・Triton 融合最適化（`server/sash/kernels/w4a16_marlin.py`, `paged_kv.py`, `engine.py`）**
-   - `quant_config.json` を自動検出し（`WEIGHT_QUANT=auto`）、4-bit LLM 層をネイティブ CUDA **Marlin**（`sgl-kernel==0.3.14.post1+cu128` + `libnuma1`、Triton / PyTorch フォールバック付き）で実行します。
-   - **Hybrid FP8 Prefill（`W4A16_PREFILL_FP8=auto`）：** 総 VRAM 20 GB 以上の SM89+ GPU では、ロード時に FP8 重みをキャッシュして Prefill（`M >= 64`）をテンソル単位 `torch._scaled_mm(..., use_fast_accum=True)` で高速計算し、Decode（`M < 64`）は 4-bit **Marlin** のまま動かします。
-   - **Pad-16 Triton 融合エピーログ（SMEM 99 KB 以下・数学的等価）：** Residual+GemmaRMSNorm+FP8、SiLU×Mul+FP8、Sigmoid×Mul+FP8、GDN Gated RMSNorm+FP8 の 1 パス融合に加え、`lm_head` 用 `W8A16Linear` INT8 Triton GEMV、SM89+ ハードウェア FP8 ViT・FP8 MTP Prefill を実装しました。
-   - **SM89 Paged-KV 1パス直読（`paged_kv.py` / `kv_backend.py`）：** `paged_append_kv_bf16_to_fp8` と `paged_gather_kv_fp8_to_bf16` により、レジスタ上で直接 FP8⇄BF16 変換して余分なインデックス・中間バッファを排除しました。
-   - **`EMBED_TOKENS_CPU=auto`：** 総 VRAM 10 GB 以上では `embed_tokens` を GPU に置いて CUDA Graph を有効化し、10 GB 未満の GPU では自動的にピン留め CPU RAM へオフロード（`DISABLE_CUDA_GRAPH=1`）して約 1.5〜2 GB の VRAM を節約します。
-3. **CUDA 12.8 / Python 3.12 高速セットアップ（`colab/install_sm80_deps.py`）**
-   - `uv venv --python 3.12` で隔離仮想環境（`server/.venv`）を作成し、`torch==2.8.0+cu128`・`triton==3.7.0` 固定、`libnuma1` 導入、ビルド済み `cp312` `.whl`（`causal-conv1d` / `flash-attn` / `sgl-kernel==0.3.14.post1+cu128`）で高速導入します。起動前の SM80+ チェックと Google Drive ホイールキャッシュにも対応しています。
-
----
-
-## クイックスタート
-
-事前量子化済み `ultra-light` モデル：**[`sho0501/Lumine2-EN-W4A16`](https://huggingface.co/sho0501/Lumine2-EN-W4A16)**（ディスク容量 約 6.1 GB、再量子化不要）
-
-### 方法 A: Google Colab（L4 / A100）
-
-英語版ノートブック [`colab/test_lumine2_sm80_colab.ipynb`](colab/test_lumine2_sm80_colab.ipynb) を開いて上から実行します：
-1. `/content/Lumine2/server/.venv`（Python 3.12、`uv` 管理）を作成し、`libnuma1` + 公式ビルド済み `causal-conv1d` / `flash-attn` / `sgl-kernel` `.whl` を高速インストール（Google Drive キャッシュ対応）。
-2. デフォルトで Hugging Face Hub から [`sho0501/Lumine2-EN-W4A16`](https://huggingface.co/sho0501/Lumine2-EN-W4A16) をダウンロード。
-3. `.venv/bin/python -m sash.check_install --smoke` を実行し、`server/start.sh`（既定 `KV_CACHE_DTYPE=fp8`, `W4A16_BACKEND=auto`, `EMBED_TOKENS_CPU=auto`）を起動・`/health` 確認・720p 画像 20 ステップベンチマークを実行。
-4. 必要に応じて `cloudflared` トンネルを起動し、Windows の `client/run.py` から接続可能にします。
-
-### 方法 B: ローカル Linux / WSL2（RTX 30 / 40 / A100）
-
-```bash
-git clone https://github.com/sho0501/Lumine2-sm80-4bit.git
-cd Lumine2-sm80-4bit
-
-# 事前量子化済み 4-bit ultra-light 重みをダウンロード
-hf download sho0501/Lumine2-EN-W4A16 --local-dir ~/models/Lumine2-EN-W4A16
-
-# server/.venv (Python 3.12) を作成して高速インストール（libnuma1 含む）
-python colab/install_sm80_deps.py --server-dir server --venv-dir server/.venv --python-version 3.12 --wheel-cache-dir ""
-
-# サーバー起動（L4 / RTX 4090 は KV_CACHE_DTYPE=fp8 推奨、10 GB 未満の GPU は自動で CPU オフロード）
-cd server
-MODEL_PATH=~/models/Lumine2-EN-W4A16 KV_CACHE_DTYPE=fp8 MAX_LEN=32768 bash start.sh --port 8000 --idle-reset-secs 3600
-```
-
-### 方法 C: 元モデルから 4-bit 量子化をやり直す場合（Colab）
-
-`LumineResearch/Lumine2-EN` または `LumineResearch/Lumine2` から W4A16 チェックポイントを作成する場合（`ultra-light` GPTQ + W8A16 ViT/lm_head/embed や AWQ / 先頭・末尾層保護）は、[`colab/quantize_lumine2_w4a16.ipynb`](colab/quantize_lumine2_w4a16.ipynb)（スクリプト本体: [`colab/quantize_lumine2_w4a16.py`](colab/quantize_lumine2_w4a16.py)）を実行してください。
+1. **アーキテクチャプロファイル拡張（`server/sash/kernels/arch_profile.py`）:** `sm80` / `sm86` / `sm89` 追加、`KV_CACHE_DTYPE=auto` と SM80/SM86 安全フォールバック。
+2. **PyTorch 非依存 Windows ネイティブ Marlin DLL（`marlin_csrc/`, `marlin_c_loader.py`）:** CUDA Graph 完全互換の純 C ABI 共有ライブラリを `ctypes` 経由でロードし、ローカルでの VS / CUDA Toolkit ビルドを不要化。
+3. **Streaming 1-Layer FP8 Prefill（`w4a16_stream_fp8.py`, `w4a16_marlin.py`）:**
+   - 20 GB 以上（L4 等）では FP8 重みを常駐キャッシュして `torch._scaled_mm` で Prefill。
+   - 20 GB 未満の SM89+（RTX 4070 12 GB 等）では `W4A16_PREFILL_FP8=auto` で自動的に `streaming` となり、1 層分の共通スクラッチ（約 96 MB）へ Marlin INT4 重みをオンザフライ展開して FP8 Tensor Core を活用（デコードは Marlin W4A16 維持）。
+4. **Windows CUDA Graph 対応 Split-K GQA Triton / 高速 SDPA / `_scaled_mm` フォールバック（`attention_backend.py`, `vit_fp8.py`, `fp8_fallback.py`）:** グラフキャプチャ中の CPU 同期排除、SDPA 最速バックエンド自動ベンチ選択、Triton 3.9（`triton-windows`）互換対応。
+5. **クライアントリアルタイム補間 & ウィンドウクロップ（`client/lumine2_client/`）:** `--crop-window`・`--time-scale`・`--mouse-scale`・スムーズハンドオフ・100 Hz マウス補間を追加。
 
 ---
 
@@ -90,15 +137,14 @@ MODEL_PATH=~/models/Lumine2-EN-W4A16 KV_CACHE_DTYPE=fp8 MAX_LEN=32768 bash start
 
 | 環境変数 | 既定値 | 説明 |
 |---|---:|---|
-| `WEIGHT_QUANT` | `auto` | `auto`（`quant_config.json` 検出時は `w4a16`、なければ `fp8`）、`fp8`、または `w4a16` |
-| `W4A16_BACKEND` | `auto` | `auto`（ネイティブ CUDA `marlin` 優先、なければ `triton` / `torch`）、`marlin`、`triton`、`torch` |
-| `W4A16_PREFILL_FP8` | `auto` | `auto`（VRAM `>= 20 GB` の SM89+ で有効: Prefill FP8 + Decode Marlin）、`1`、`0` |
+| `WEIGHT_QUANT` | `auto` | `auto`（`quant_config.json` 検出時は `w4a16`、なければ `fp8`）、`fp8`、`w4a16` |
+| `W4A16_BACKEND` | `auto` | `auto`（CUDA `marlin` 優先、なければ `triton` / `torch`）、`marlin`、`triton`、`torch` |
+| `W4A16_PREFILL_FP8` | `auto` | `auto`（SM89+ `>= 20 GB` で常駐、`20 GB` 未満で `streaming` 1 層展開）、`streaming`、`1`、`0` |
+| `W4A16_STREAM_FP8_MIN_M` | `256` | Streaming FP8 Prefill を発動する最小トークン数 `M`（未満は Marlin W4A16） |
 | `VIT_WEIGHT_DTYPE` | `auto` | `auto`（SM89+ は `fp8`、その他は `>= 14 GB` で `bf16` / `<= 12 GB` で `w8a16`）、`fp8`、`bf16`、`w8a16` |
-| `KV_CACHE_DTYPE` | `auto` | `auto`（SM90/SM120 は `fp8`、SM80/SM86/SM89 は `bf16`）、`fp8`（SM89 で推奨 / SM80・86 は自動フォールバック）、`bf16` |
-| `EMBED_TOKENS_CPU` | `auto` | `auto`（VRAM `< 10 GB` で CPU オフロード、`>= 10 GB` で GPU + CUDA Graph 有効）、`1`、`0` |
-| `DISABLE_CUDA_GRAPH` | `0` | `1` を設定すると ViT / デコード / MTP の CUDA Graph を使わず Eager モードで実行 |
-| `MAX_LEN` | `131072` | KV キャッシュ容量（トークン数）。12〜24 GB GPU では `32768` または `65536` を推奨 |
-| `PREFILL_PROFILE` | `0` | `1` を設定すると W4A16 prefill 内部の各段階 CUDA イベント計測値を `_timing.prefill_profile` に出力 |
+| `KV_CACHE_DTYPE` | `auto` | `auto`（SM90/SM120 は `fp8`、SM80/SM86/SM89 は `bf16`）、`fp8`（SM89 で推奨）、`bf16` |
+| `EMBED_TOKENS_CPU` | `auto` | `auto`（VRAM `< 10 GB` で CPU オフロード）、`1`（4070 で約 9 GB 動作）、`0` |
+| `MAX_LEN` | `131072` | KV キャッシュ容量（`start_windows.bat` では 12 GB 向けに `16384` を既定設定） |
 
 ---
 
