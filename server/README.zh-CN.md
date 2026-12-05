@@ -1,13 +1,15 @@
 <h1 align="center">Lumine2 Server</h1>
 <p align="center">Lumine 2 实时推理引擎 · SASH 上下文管理</p>
-<p align="center"><a href="README.md">English</a> · <strong>简体中文</strong></p>
+<p align="center"><a href="README.md">English</a> · <a href="README.ja.md">日本語</a> · <strong>简体中文</strong></p>
 <p align="center"><a href="../README.zh-CN.md">项目总览</a> · <a href="#quick-start">快速开始</a> · <a href="docs/INSTALL.zh-CN.md">安装指南</a> · <a href="docs/CONFIGURATION.zh-CN.md">配置附录</a> · <a href="../client/README.zh-CN.md">客户端</a></p>
 
 为基于 Qwen3.5-9B 的 Lumine 2 提供实时推理与 OpenAI 兼容接口。通过 **SASH（Sliding-And-Sawtooth Hybrid）推理**维护情节历史与近期历史，支持长时间连续游戏。
 
 <a id="deployment"></a>
 
-**运行环境：** Linux / WSL2 · Python 3.13 · CUDA 13.0 / 13.3 · NVIDIA RTX 5090（SM120）/ H100（SM90），其他型号不保证可用。
+**运行环境：**
+- **上游 FP8：** Linux / WSL2 · Python 3.13 · CUDA 13.0 / 13.3 · NVIDIA RTX 5090（SM120）/ H100（SM90）。
+- **本分支（SM80+ / W4A16）：** Linux / WSL2 / Google Colab · Python 3.11–3.13 · CUDA 12.4–13.3 · NVIDIA A100（SM80）/ RTX 30 系（SM86）/ L4 与 RTX 40 系（SM89），通过 [`requirements-sm80.txt`](requirements-sm80.txt) 及预量化 4-bit 权重 [`sho0501/Lumine2-EN-W4A16`](https://huggingface.co/sho0501/Lumine2-EN-W4A16) 运行（`WEIGHT_QUANT=auto|w4a16`）。
 
 <details>
 <summary>部署说明：同机 WSL2 与独立 Linux 服务器</summary>
@@ -126,21 +128,6 @@ curl --fail http://localhost:8000/health
 ## 2. 核心结构
 
 SASH 将上下文分成两个时间尺度：**情节历史**保存跨越数分钟的观察—推理—动作片段，**近期历史**保存连续的观察—动作对。近期历史随新推理锯齿式重置，情节历史按滑动窗口保留。
-
-<table align="center" width="100%" style="display: table; width: 100%; table-layout: fixed;">
-  <tr>
-    <td width="50%" align="center" valign="top">
-      <a href="docs/figures/history_sliding_a_v9.pdf"><img src="docs/figures/history_sliding_a_v9.png" width="100%" alt="SASH 上下文窗口：上层为情节历史，下层为近期历史；新的推理片段保留到上层，并触发下层的锯齿式重置。"></a>
-      <p align="center"><strong>（a）SASH&nbsp;上下文窗口</strong><br><sub>情节历史&nbsp;+&nbsp;近期历史</sub></p>
-    </td>
-    <td width="50%" align="center" valign="top">
-      <a href="docs/figures/history_sliding_b_v9.pdf"><img src="docs/figures/history_sliding_b_v9.png" width="100%" alt="历史更新时序：累积近期历史，将新的推理片段保留到情节历史，并在超出保留上限时移除最早片段。"></a>
-      <p align="center"><strong>（b）历史更新时序</strong><br><sub>累积&nbsp;→&nbsp;推理&nbsp;→&nbsp;整理</sub></p>
-    </td>
-  </tr>
-</table>
-
-<p align="center"><sub>O = 观察 · R = 推理 · A = 动作 · E = 推理片段。点击图片可查看原始 PDF。</sub></p>
 
 默认保留最多 **15 个推理片段**与 **120 帧近期历史**（5 Hz 下为 24 秒）。完整更新规则、纯动作模式与内核实现见[架构与实现](docs/ARCHITECTURE.zh-CN.md)。
 

@@ -1,6 +1,6 @@
 <h1 align="center">Lumine2 Client</h1>
 <p align="center">Windows 游戏交互与实时评测</p>
-<p align="center"><a href="README.md">English</a> · <strong>简体中文</strong></p>
+<p align="center"><a href="README.md">English</a> · <a href="README.ja.md">日本語</a> · <strong>简体中文</strong></p>
 <p align="center"><a href="../README.zh-CN.md">项目总览</a> · <a href="#quick-start">快速开始</a> · <a href="docs/INSTALL.zh-CN.md">安装指南</a> · <a href="docs/CONFIGURATION.zh-CN.md">配置附录</a> · <a href="../server/README.zh-CN.md">服务端</a></p>
 
 捕获当前游戏画面，向模型服务发送请求，再执行返回的键鼠动作。游戏持续运行，推理与动作执行并行，客户端记录每一步的结果与时间。
@@ -98,7 +98,9 @@ client/
 │   │   ├── interruptible.py  模型客户端的包装：按 Ctrl+F12 可中断请求，启动时只 reset 一次
 │   │   └── action_protocol.py  模型动作格式：动作解析、鼠标拆分、按键名映射、与提示词一致的时序常量（OBS_FPS、ACTION_FPS、NUM_CHUNK）
 │   └── env/
-│       ├── game_env.py   Gymnasium 封装：截图、窗口焦点、动作执行（含高精度 ActionTimer）
+│       ├── game_env.py       Gymnasium 封装：截图、窗口焦点、亚帧鼠标插值与动作执行（含高精度 ActionTimer）
+│       ├── window_crop.py    窗口客户区裁剪（`GetClientRect` / `ClientToScreen`）、DPI 缩放与 `--mouse-scale`
+│       ├── mouse_motion.py   80–120 Hz 鼠标插值、批次边界平滑交接与指数衰减惯性
 │       ├── windows_input.py  按键、鼠标按钮、相对移动和滚轮输入
 │       └── stop_hotkey.py    Ctrl+F12 停止热键，以及各线程共用的停止事件
 ├── prompts/          游戏提示词与模式结尾

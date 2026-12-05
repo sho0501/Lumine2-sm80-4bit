@@ -105,8 +105,8 @@ MODEL_PATH=~/models/Lumine2-EN-W4A16 KV_CACHE_DTYPE=fp8 MAX_LEN=32768 bash start
 ## ドキュメント
 
 - 移植調査ノート・変更点詳細：[`PORTING_NOTES.md`](PORTING_NOTES.md)
-- サーバー概要・全設定一覧：[`server/README.md`](server/README.md) · [`server/docs/CONFIGURATION.md`](server/docs/CONFIGURATION.md)
-- Windows クライアント導入：[`client/README.md`](client/README.md) · [`client/docs/INSTALL.md`](client/docs/INSTALL.md)
+- サーバー概要・全設定一覧：[`server/README.ja.md`](server/README.ja.md) · [`server/docs/CONFIGURATION.md`](server/docs/CONFIGURATION.md)
+- Windows クライアント導入：[`client/README.ja.md`](client/README.ja.md) · [`client/docs/INSTALL.md`](client/docs/INSTALL.md)
 
 ## クレジット & ライセンス
 

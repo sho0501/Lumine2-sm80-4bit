@@ -1,6 +1,6 @@
 <h1 align="center">Lumine2 Client</h1>
 <p align="center">Windows game interaction and real-time evaluation</p>
-<p align="center"><strong>English</strong> · <a href="README.zh-CN.md">简体中文</a></p>
+<p align="center"><strong>English</strong> · <a href="README.ja.md">日本語</a> · <a href="README.zh-CN.md">简体中文</a></p>
 <p align="center"><a href="../README.md">Overview</a> · <a href="#quick-start">Quick start</a> · <a href="docs/INSTALL.md">Installation</a> · <a href="docs/CONFIGURATION.md">Configuration</a> · <a href="../server/README.md">Server</a></p>
 
 Capture the current game screen, request the next action from the model server, and execute the returned keyboard and mouse input. The game keeps running while inference and execution overlap; each step is logged with its result and timing.
@@ -98,7 +98,9 @@ client/
 │   │   ├── interruptible.py  Interruptible client wrapper; resets once at startup
 │   │   └── action_protocol.py  Action parsing, mouse splitting, key mapping and timing constants
 │   └── env/
-│       ├── game_env.py       Gymnasium wrapper: capture, focus and timed action execution
+│       ├── game_env.py       Gymnasium wrapper: capture, focus, sub-frame mouse interp and timed execution
+│       ├── window_crop.py    Client-area cropping (`GetClientRect` / `ClientToScreen`), DPI scaling and `--mouse-scale`
+│       ├── mouse_motion.py   80-120 Hz mouse interpolation, batch handoff grace and inertia decay
 │       ├── windows_input.py  Keyboard, mouse buttons, relative movement and scrolling
 │       └── stop_hotkey.py    Ctrl+F12 and the shared stop event
 ├── prompts/          Game prompts and mode endings
