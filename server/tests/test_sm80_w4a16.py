@@ -21,6 +21,8 @@ from sash.kernels.w4a16_marlin import (
     BF16Linear,
     W4A16MarlinLinear,
     W8A16Linear,
+    _dequant_cublas_w4a16,
+    _probe_external_marlin,
     _select_w4a16_triton_config,
     detect_weight_quant,
     embed_lookup,
@@ -28,6 +30,7 @@ from sash.kernels.w4a16_marlin import (
     resolve_embed_tokens_cpu,
     resolve_vit_weight_dtype,
     unpack_int4_nk_to_bf16,
+    unpack_int4_nk_to_bf16_fast,
 )
 
 
@@ -307,6 +310,38 @@ class W4A16LinearTests(unittest.TestCase):
             self.assertIn(lin_fallback.backend, ("triton", "torch"))
             with self.assertRaises(ValueError):
                 W4A16MarlinLinear(wp_odd, ws_odd, group_size=gs, backend="marlin")
+
+    def test_dequant_cublas_prefill_and_sgl_kernel_submodule_probe(self):
+        # 1. unpack_int4_nk_to_bf16_fast and _dequant_cublas_w4a16 parity for M=64 and M=893
+        torch.manual_seed(11)
+        n, k, gs = 64, 256, 128
+        q_signed = torch.randint(-8, 8, (n, k), dtype=torch.int32)
+        ws = (torch.rand((n, k // gs), dtype=torch.bfloat16) * 0.05 + 0.01)
+        wp = _pack_sym_int4_nk(q_signed)
+        w_ref = unpack_int4_nk_to_bf16(wp, ws, group_size=gs)
+        w_fast = unpack_int4_nk_to_bf16_fast(wp, ws, group_size=gs)
+        torch.testing.assert_close(w_fast, w_ref, rtol=0, atol=0)
+        for m in (64, 893):
+            x = torch.randn((1, m, k), dtype=torch.bfloat16)
+            got = _dequant_cublas_w4a16(x, wp, ws, gs)
+            expected = F.linear(x, w_ref)
+            torch.testing.assert_close(got, expected, rtol=0, atol=0)
+
+        # 2. Regression: sgl_kernel package where `scalar_type` is only a submodule (not in __init__.py)
+        pkg = types.ModuleType("sgl_kernel")
+        pkg.__path__ = []
+        pkg.gptq_marlin_gemm = lambda *a, **k: None
+        pkg.gptq_marlin_repack = lambda *a, **k: None
+        sub = types.ModuleType("sgl_kernel.scalar_type")
+        sub.scalar_types = types.SimpleNamespace(uint4b8=types.SimpleNamespace(id=6))
+        _probe_external_marlin.cache_clear()
+        try:
+            with mock.patch.dict(sys.modules, {"sgl_kernel": pkg, "sgl_kernel.scalar_type": sub}):
+                kind, ops = _probe_external_marlin()
+                self.assertEqual(kind, "sgl_kernel")
+                self.assertIs(ops, pkg)
+        finally:
+            _probe_external_marlin.cache_clear()
 
 
 if __name__ == "__main__":

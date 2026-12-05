@@ -74,32 +74,52 @@ def load_quant_config(model_path: str | Path) -> dict:
     return json.loads(p.read_text(encoding="utf-8"))
 
 
+_LAST_MARLIN_PROBE_ERROR: str | None = None
+
+
 @lru_cache(maxsize=1)
 def _probe_external_marlin():
     """Return (kind, ops_module) if a native BF16 Marlin CUDA kernel package is installed."""
+    global _LAST_MARLIN_PROBE_ERROR
+    errors: list[str] = []
     try:
         import sgl_kernel  # type: ignore
+        from sgl_kernel import scalar_type as _sgl_st  # type: ignore
         if (
             hasattr(sgl_kernel, "gptq_marlin_gemm")
             and hasattr(sgl_kernel, "gptq_marlin_repack")
-            and hasattr(sgl_kernel, "scalar_type")
+            and hasattr(_sgl_st, "scalar_types")
+            and hasattr(_sgl_st.scalar_types, "uint4b8")
         ):
+            _LAST_MARLIN_PROBE_ERROR = None
             return ("sgl_kernel", sgl_kernel)
-    except Exception:
-        pass
+        errors.append("sgl_kernel missing required gptq_marlin_* or scalar_types.uint4b8 attributes")
+    except Exception as exc:
+        errors.append(f"sgl_kernel: {type(exc).__name__}: {exc}")
     try:
         from vllm import _custom_ops as vllm_ops  # type: ignore
         if hasattr(vllm_ops, "gptq_marlin_gemm") and hasattr(vllm_ops, "gptq_marlin_repack"):
+            _LAST_MARLIN_PROBE_ERROR = None
             return ("vllm", vllm_ops)
-    except Exception:
-        pass
+        errors.append("vllm._custom_ops missing gptq_marlin_gemm/repack")
+    except Exception as exc:
+        errors.append(f"vllm: {type(exc).__name__}: {exc}")
     try:
         import gptqmodel_marlin_kernels as gm_ops  # type: ignore
         if hasattr(gm_ops, "gptq_marlin_gemm") and hasattr(gm_ops, "gptq_marlin_repack"):
+            _LAST_MARLIN_PROBE_ERROR = None
             return ("gptqmodel", gm_ops)
-    except Exception:
-        pass
+        errors.append("gptqmodel_marlin_kernels missing gptq_marlin_gemm/repack")
+    except Exception as exc:
+        errors.append(f"gptqmodel: {type(exc).__name__}: {exc}")
+    _LAST_MARLIN_PROBE_ERROR = "; ".join(errors) if errors else "no Marlin package installed"
     return (None, None)
+
+
+def get_marlin_probe_info() -> dict[str, str | None]:
+    """Return probed external Marlin op kind and any diagnostic error string."""
+    kind, _ = _probe_external_marlin()
+    return {"kind": kind, "error": _LAST_MARLIN_PROBE_ERROR}
 
 
 def resolve_w4a16_backend(requested: str | None = None, *, is_cuda: bool = True) -> str:
@@ -112,7 +132,8 @@ def resolve_w4a16_backend(requested: str | None = None, *, is_cuda: bool = True)
     if req == "marlin":
         kind, _ = _probe_external_marlin()
         if kind is None:
-            raise RuntimeError("W4A16_BACKEND=marlin requested, but no Marlin CUDA extension is installed")
+            detail = _LAST_MARLIN_PROBE_ERROR or "no Marlin CUDA extension found"
+            raise RuntimeError(f"W4A16_BACKEND=marlin requested, but Marlin CUDA extension unavailable ({detail})")
         return "marlin"
     if req == "triton":
         if not _HAS_TRITON:
@@ -252,6 +273,36 @@ def _triton_w4a16_gemm(
     return out.reshape(*orig_shape[:-1], N)
 
 
+if _HAS_TRITON:
+    @triton.jit
+    def _unpack_int4_bf16_kernel(
+        W_ptr, S_ptr, Out_ptr,
+        K_PACK,
+        stride_wn, stride_wk,
+        stride_sn, stride_sk,
+        stride_on, stride_ok,
+        GROUP_SIZE: tl.constexpr,
+        BLOCK_P: tl.constexpr,
+    ):
+        """Fused symmetric INT4 (zp=8) -> BF16 weight dequantization (1 int32 word = 8 elems)."""
+        row = tl.program_id(0)
+        p_blk = tl.program_id(1)
+        p_offs = p_blk * BLOCK_P + tl.arange(0, BLOCK_P)
+        p_mask = p_offs < K_PACK
+        packed = tl.load(W_ptr + row * stride_wn + p_offs * stride_wk, mask=p_mask, other=0)
+        g_offs = (p_offs * 8) // GROUP_SIZE
+        sc = tl.load(S_ptr + row * stride_sn + g_offs * stride_sk, mask=p_mask, other=1.0).to(tl.bfloat16)
+        shifts = tl.arange(0, 8) * 4
+        nibbles = (packed[:, None] >> shifts[None, :]) & 0xF
+        vals = (nibbles - 8).to(tl.bfloat16) * sc[:, None]
+        out_offs = p_offs[:, None] * 8 + tl.arange(0, 8)[None, :]
+        tl.store(
+            Out_ptr + row * stride_on + out_offs * stride_ok,
+            vals,
+            mask=p_mask[:, None],
+        )
+
+
 def unpack_int4_nk_to_bf16(
     w_packed: torch.Tensor,
     w_scale: torch.Tensor,
@@ -267,6 +318,44 @@ def unpack_int4_nk_to_bf16(
     signed = (nibbles - zero_point).to(torch.bfloat16)
     scales_exp = w_scale.to(torch.bfloat16).repeat_interleave(group_size, dim=1)
     return signed * scales_exp
+
+
+def unpack_int4_nk_to_bf16_fast(
+    w_packed: torch.Tensor,
+    w_scale: torch.Tensor,
+    group_size: int = 128,
+) -> torch.Tensor:
+    """Fast CUDA Triton unpack (zp=8) -> [N, K] BF16, falling back to reference unpack on CPU."""
+    if _HAS_TRITON and w_packed.is_cuda and group_size in (32, 64, 128):
+        n, k_pack = w_packed.shape
+        k = k_pack * 8
+        out = torch.empty((n, k), dtype=torch.bfloat16, device=w_packed.device)
+        block_p = 32
+        grid = (n, triton.cdiv(k_pack, block_p))
+        _unpack_int4_bf16_kernel[grid](
+            w_packed, w_scale, out,
+            k_pack,
+            w_packed.stride(0), w_packed.stride(1),
+            w_scale.stride(0), w_scale.stride(1),
+            out.stride(0), out.stride(1),
+            GROUP_SIZE=group_size,
+            BLOCK_P=block_p,
+            num_warps=4,
+            num_stages=1,
+        )
+        return out
+    return unpack_int4_nk_to_bf16(w_packed, w_scale, group_size=group_size)
+
+
+def _dequant_cublas_w4a16(
+    x: torch.Tensor,
+    w_packed: torch.Tensor,
+    w_scale: torch.Tensor,
+    group_size: int,
+) -> torch.Tensor:
+    """Unpack INT4->BF16 on the fly and run native cuBLAS BF16 linear (fast for large-M Prefill)."""
+    w_bf16 = unpack_int4_nk_to_bf16_fast(w_packed, w_scale, group_size=group_size)
+    return F.linear(x, w_bf16)
 
 
 def _nk_to_gptq_qweight(w_packed_nk: torch.Tensor) -> torch.Tensor:
@@ -394,7 +483,11 @@ class W4A16MarlinLinear:
             max((self.out_features // 64) * 16, 4096), dtype=torch.int32, device=dev
         )
         if kind == "sgl_kernel":
-            self._marlin_qtype = ops.scalar_type.scalar_types.uint4b8
+            if hasattr(ops, "scalar_type"):
+                st_mod = ops.scalar_type
+            else:
+                from sgl_kernel import scalar_type as st_mod  # type: ignore
+            self._marlin_qtype = st_mod.scalar_types.uint4b8
         self._marlin_ops = ops
         # Release raw packed weights after repacking so Marlin does not double VRAM usage.
         self.w_packed = None
@@ -445,6 +538,9 @@ class W4A16MarlinLinear:
                 )
             return out.reshape(*orig[:-1], self.out_features)
         if self.backend == "triton":
+            m_tokens = x.numel() // self.in_features
+            if m_tokens >= 64:
+                return _dequant_cublas_w4a16(x, self.w_packed, self.w_scale, self.group_size)
             return _triton_w4a16_gemm(x, self.w_packed, self.w_scale, self.group_size)
         w_bf16 = unpack_int4_nk_to_bf16(
             self.w_packed, self.w_scale, group_size=self.group_size, zero_point=self.zero_point

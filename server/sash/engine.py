@@ -643,9 +643,11 @@ def _load_weights_w4a16(path, sd):
         w.vit = None
 
     backend_used = w.layers[0].gateup_w4.backend if w.layers else "none"
+    marlin_kind = getattr(w.layers[0].gateup_w4, "_marlin_kind", None) if w.layers else None
+    backend_desc = f"{backend_used}({marlin_kind})" if marlin_kind else backend_used
     vit_q = w.vit.blocks[0].qkv_lin.backend if (w.vit and w.vit.blocks) else "none"
     print(
-        f"[load_weights] W4A16 checkpoint loaded (group_size={group_size}, backend={backend_used}, "
+        f"[load_weights] W4A16 checkpoint loaded (group_size={group_size}, backend={backend_desc}, "
         f"vit={vit_q}, embed_dev={w.embed.device.type})",
         flush=True,
     )

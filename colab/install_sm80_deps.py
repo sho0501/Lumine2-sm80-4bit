@@ -943,6 +943,13 @@ def main(argv: list[str] | None = None) -> int:
         force_source=args.force_source_build,
     )
 
+    if post_env_info.get("torch_mm") == "2.8":
+        _log("[marlin] Installing prebuilt sgl-kernel==0.3.18.post1 (--no-deps) for native CUDA Marlin W4A16 ...")
+        try:
+            uv_pip_install(["--no-deps", "sgl-kernel==0.3.18.post1"], python_bin=python_bin)
+        except Exception as exc:
+            _log(f"[marlin] Warning: sgl-kernel install failed ({exc}); falling back to Triton W4A16 backend.")
+
     _log("[step 5/6] Installing Lumine2 server package (editable, --no-deps) ...")
     uv_pip_install(["--no-deps", "-e", str(server_dir)], python_bin=python_bin)
 
