@@ -1,0 +1,734 @@
+#!/usr/bin/env python3
+"""Fast, transparent SM80+ dependency installer for Google Colab (L4 / A100) and Linux.
+
+Features:
+1. Uses ``uv pip install`` for fast dependency resolution and downloads.
+2. Detects Python / PyTorch / CUDA / C++11 ABI tags and installs matching prebuilt
+   ``.whl`` binaries from GitHub Releases (``Dao-AILab/causal-conv1d`` and
+   ``Dao-AILab/flash-attention``) instead of compiling from source.
+3. Optionally aligns PyTorch to a version with prebuilt wheels for both packages
+   when the preinstalled Colab PyTorch has no matching release binaries.
+4. Caches downloaded or source-built wheels under Google Drive
+   (e.g. ``/content/drive/MyDrive/lumine2/wheels``) for near-instant reuse.
+5. When falling back to source builds, restricts CUDA compilation to the active GPU
+   architecture only (``TORCH_CUDA_ARCH_LIST``, ``FLASH_ATTN_CUDA_ARCHS``),
+   computes a safe ``MAX_JOBS``, uses ``ninja``, and streams live build output.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import urllib.error
+import urllib.request
+import zipfile
+
+try:
+    from packaging.version import InvalidVersion, Version
+except ImportError:  # pragma: no cover - fallback before packaging is installed
+    InvalidVersion = ValueError  # type: ignore[misc, assignment]
+    Version = None  # type: ignore[misc, assignment]
+
+
+CAUSAL_CONV1D_REPO = "Dao-AILab/causal-conv1d"
+FLASH_ATTN_REPO = "Dao-AILab/flash-attention"
+DEFAULT_WHEEL_CACHE = "/content/drive/MyDrive/lumine2/wheels"
+
+_LOCAL_TAG_RE = re.compile(
+    r"^(cu\d+)torch(\d+\.\d+)(?:cxx11abi(TRUE|FALSE))?$",
+    re.IGNORECASE,
+)
+
+
+def _log(msg: str) -> None:
+    print(msg, flush=True)
+
+
+def _parse_version(ver_str: str):
+    if Version is not None:
+        return Version(ver_str)
+    parts = [int(x) for x in re.findall(r"\d+", ver_str)]
+    return tuple(parts)
+
+
+def _normalize_cu_major(cu_tag: str | None) -> str | None:
+    if not cu_tag:
+        return None
+    m = re.match(r"^cu(\d+)$", cu_tag.lower())
+    if not m:
+        return None
+    digits = m.group(1)
+    if len(digits) <= 2:
+        return f"cu{digits}"
+    return f"cu{digits[:2]}"
+
+
+def parse_wheel_tags(filename: str, dist_prefix: str) -> dict | None:
+    """Parse PEP 427 wheel filename and Dao-AILab CUDA/PyTorch/ABI local tags."""
+    name = os.path.basename(filename)
+    if not name.endswith(".whl"):
+        return None
+    stem = name[:-4]
+    parts = stem.split("-")
+    if len(parts) == 5:
+        dist, full_ver, py_tag, abi_tag, plat_tag = parts
+    elif len(parts) == 6:
+        dist, full_ver, _build, py_tag, abi_tag, plat_tag = parts
+    else:
+        return None
+
+    expected_dist = dist_prefix.lower().replace("-", "_")
+    if dist.lower().replace("-", "_") != expected_dist:
+        return None
+
+    if "+" in full_ver:
+        base_ver, local_tag = full_ver.split("+", 1)
+    else:
+        base_ver, local_tag = full_ver, ""
+
+    cu_tag = None
+    cu_major = None
+    torch_mm = None
+    cxx11abi = None
+    if local_tag:
+        m = _LOCAL_TAG_RE.match(local_tag)
+        if m:
+            cu_tag = m.group(1).lower()
+            cu_major = _normalize_cu_major(cu_tag)
+            torch_mm = m.group(2)
+            cxx11abi = m.group(3).upper() if m.group(3) else None
+
+    return {
+        "filename": name,
+        "dist": dist.lower(),
+        "base_ver": base_ver,
+        "cu_tag": cu_tag,
+        "cu_major": cu_major,
+        "torch_mm": torch_mm,
+        "cxx11abi": cxx11abi,
+        "py_tag": py_tag,
+        "abi_tag": abi_tag,
+        "plat_tag": plat_tag,
+    }
+
+
+def _py_compatible(tags: dict, py_tag: str) -> bool:
+    return tags["py_tag"] == py_tag or tags["abi_tag"] == "abi3"
+
+
+def select_best_wheel(
+    assets: list[dict],
+    dist_prefix: str,
+    py_tag: str,
+    torch_mm: str,
+    cu_major: str,
+    cu_mm: str | None = None,
+    cxx11abi: str = "TRUE",
+    plat_tag: str = "linux_x86_64",
+) -> dict | None:
+    """Select the newest compatible prebuilt release asset for this environment."""
+    target_cu_major = _normalize_cu_major(cu_major)
+    target_abi = cxx11abi.upper()
+    candidates: list[tuple[tuple, dict]] = []
+
+    for asset in assets:
+        name = asset.get("name") or ""
+        tags = parse_wheel_tags(name, dist_prefix)
+        if tags is None:
+            continue
+        if tags["plat_tag"] != plat_tag:
+            continue
+        if not _py_compatible(tags, py_tag):
+            continue
+        if tags["torch_mm"] != torch_mm:
+            continue
+        if tags["cu_major"] != target_cu_major:
+            continue
+        if tags["cxx11abi"] != target_abi:
+            continue
+
+        try:
+            parsed_ver = _parse_version(tags["base_ver"])
+        except InvalidVersion:
+            continue
+
+        is_stable = 0 if getattr(parsed_ver, "is_prerelease", False) else 1
+        exact_cu_mm = 1 if (cu_mm and tags["cu_tag"] == cu_mm.lower()) else 0
+        exact_py = 1 if tags["py_tag"] == py_tag else 0
+        score = (is_stable, parsed_ver, exact_cu_mm, exact_py)
+        candidates.append((score, asset))
+
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    return candidates[0][1]
+
+
+def find_best_common_torch_version(
+    cc_assets: list[dict],
+    fa_assets: list[dict],
+    py_tag: str,
+    cu_major: str,
+    plat_tag: str = "linux_x86_64",
+) -> str | None:
+    """Return the highest ``torch_mm`` (e.g. '2.8') with wheels in both repos."""
+    target_cu_major = _normalize_cu_major(cu_major)
+
+    def _supported_torch_set(assets: list[dict], dist_prefix: str) -> set[str]:
+        found: set[str] = set()
+        for asset in assets:
+            tags = parse_wheel_tags(asset.get("name") or "", dist_prefix)
+            if tags is None:
+                continue
+            if tags["plat_tag"] != plat_tag or not _py_compatible(tags, py_tag):
+                continue
+            if tags["cu_major"] != target_cu_major or not tags["torch_mm"]:
+                continue
+            found.add(tags["torch_mm"])
+        return found
+
+    common = _supported_torch_set(cc_assets, "causal_conv1d") & _supported_torch_set(
+        fa_assets, "flash_attn"
+    )
+    if not common:
+        return None
+    return max(common, key=_parse_version)
+
+
+def arch_env_for_capability(cap: tuple[int, int]) -> dict[str, str]:
+    """Return single-architecture CUDA compile flags for nvcc / flash-attn."""
+    major, minor = int(cap[0]), int(cap[1])
+    return {
+        "TORCH_CUDA_ARCH_LIST": f"{major}.{minor}",
+        "FLASH_ATTN_CUDA_ARCHS": f"{major}{minor}",
+    }
+
+
+def compute_safe_max_jobs(
+    cpu_count: int,
+    total_ram_gb: float | None,
+    env_override: str | None = None,
+) -> int:
+    """Choose a safe parallel compile count based on CPUs and host RAM (~3 GB/job)."""
+    if env_override is not None and str(env_override).strip():
+        try:
+            return max(1, int(str(env_override).strip()))
+        except ValueError:
+            pass
+    cpus = max(1, int(cpu_count))
+    cpu_jobs = max(1, cpus - 1) if cpus > 2 else cpus
+    if total_ram_gb is not None and total_ram_gb > 0:
+        ram_jobs = max(1, int(total_ram_gb // 3.0))
+        return max(1, min(cpu_jobs, ram_jobs, 8))
+    return max(1, min(cpu_jobs, 4))
+
+
+def _total_ram_gb() -> float | None:
+    meminfo = Path("/proc/meminfo")
+    if meminfo.is_file():
+        for line in meminfo.read_text(encoding="utf-8", errors="ignore").splitlines():
+            if line.startswith("MemTotal:"):
+                parts = line.split()
+                if len(parts) >= 2 and parts[1].isdigit():
+                    return int(parts[1]) / (1024.0 * 1024.0)
+    return None
+
+
+def _in_virtualenv() -> bool:
+    return (
+        sys.prefix != getattr(sys, "base_prefix", sys.prefix)
+        or bool(os.environ.get("VIRTUAL_ENV"))
+        or bool(os.environ.get("CONDA_PREFIX"))
+    )
+
+
+def _uv_cmd_prefix() -> list[str]:
+    uv_bin = shutil.which("uv")
+    if uv_bin:
+        cmd = [uv_bin, "pip", "install"]
+    else:
+        cmd = [sys.executable, "-m", "uv", "pip", "install"]
+    if _in_virtualenv():
+        cmd.extend(["--python", sys.executable])
+    else:
+        cmd.append("--system")
+    return cmd
+
+
+def _run_stream(cmd: list[str], env: dict[str, str] | None = None, cwd: str | None = None) -> None:
+    _log(f"+ {' '.join(cmd)}")
+    subprocess.run(cmd, check=True, env=env, cwd=cwd)
+
+
+def ensure_uv() -> None:
+    if shutil.which("uv"):
+        return
+    try:
+        subprocess.run(
+            [sys.executable, "-m", "uv", "--version"],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        return
+    except Exception:
+        pass
+    _log("[setup] Installing uv via pip ...")
+    _run_stream([sys.executable, "-m", "pip", "install", "uv"])
+
+
+def uv_pip_install(args: list[str], env: dict[str, str] | None = None, cwd: str | None = None) -> None:
+    _run_stream([*_uv_cmd_prefix(), *args], env=env, cwd=cwd)
+
+
+def probe_environment() -> dict:
+    """Inspect current Python/Torch/CUDA/GPU/CPU/RAM details using a fresh probe."""
+    probe_code = """
+import json, sys
+info = {
+    "py_tag": f"cp{sys.version_info.major}{sys.version_info.minor}",
+    "torch_version": None,
+    "torch_mm": None,
+    "cuda_version": None,
+    "cu_major": None,
+    "cu_mm": None,
+    "cxx11abi": "TRUE",
+    "gpu_cap": None,
+    "gpu_name": None,
+}
+try:
+    import torch
+    info["torch_version"] = torch.__version__
+    m = torch.__version__.split("+", 1)[0].split(".")
+    if len(m) >= 2:
+        info["torch_mm"] = f"{m[0]}.{m[1]}"
+    info["cxx11abi"] = "TRUE" if getattr(torch._C, "_GLIBCXX_USE_CXX11_ABI", True) else "FALSE"
+    cuda_ver = getattr(torch.version, "cuda", None)
+    info["cuda_version"] = cuda_ver
+    if cuda_ver:
+        cparts = cuda_ver.split(".")
+        if len(cparts) >= 2:
+            info["cu_major"] = f"cu{cparts[0]}"
+            info["cu_mm"] = f"cu{cparts[0]}{cparts[1]}"
+    if torch.cuda.is_available():
+        cap = torch.cuda.get_device_capability(0)
+        info["gpu_cap"] = [int(cap[0]), int(cap[1])]
+        info["gpu_name"] = torch.cuda.get_device_name(0)
+except Exception as exc:
+    info["torch_error"] = str(exc)
+print(json.dumps(info))
+"""
+    raw = subprocess.check_output([sys.executable, "-c", probe_code], text=True)
+    info = json.loads(raw.strip().splitlines()[-1])
+    info["cpu_count"] = os.cpu_count() or 2
+    info["total_ram_gb"] = _total_ram_gb()
+    return info
+
+
+def is_module_importable(module_name: str) -> bool:
+    proc = subprocess.run(
+        [sys.executable, "-c", f"import {module_name}"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    return proc.returncode == 0
+
+
+def fetch_github_release_assets(repo: str, per_page: int = 15) -> list[dict]:
+    url = f"https://api.github.com/repos/{repo}/releases?per_page={per_page}"
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "User-Agent": "Lumine2-SM80-Colab-Installer",
+    }
+    gh_token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+    if gh_token:
+        headers["Authorization"] = f"Bearer {gh_token}"
+
+    req = urllib.request.Request(url, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            releases = json.loads(resp.read().decode("utf-8"))
+    except Exception as exc:
+        _log(f"[warn] Could not query GitHub releases for {repo}: {exc}")
+        return []
+
+    assets: list[dict] = []
+    for rel in releases:
+        if rel.get("draft"):
+            continue
+        for asset in rel.get("assets", []):
+            if (asset.get("name") or "").endswith(".whl"):
+                assets.append(
+                    {
+                        "name": asset["name"],
+                        "browser_download_url": asset["browser_download_url"],
+                        "size": asset.get("size", 0),
+                    }
+                )
+    return assets
+
+
+def cache_subdirs(cache_root: Path, env_info: dict) -> tuple[Path, Path]:
+    py_tag = env_info["py_tag"]
+    torch_mm = env_info["torch_mm"] or "unknown"
+    cu_major = env_info["cu_major"] or "nocuda"
+    abi = env_info["cxx11abi"]
+    cap = env_info.get("gpu_cap")
+    sm_tag = f"{cap[0]}{cap[1]}" if cap else "nosm"
+
+    base_key = f"{py_tag}_torch{torch_mm}_{cu_major}_abi{abi}"
+    prebuilt_dir = cache_root / "prebuilt" / base_key
+    built_dir = cache_root / "built" / f"{base_key}_sm{sm_tag}"
+    return prebuilt_dir, built_dir
+
+
+def find_cached_wheel(
+    cache_root: Path | None,
+    dist_prefix: str,
+    env_info: dict,
+    plat_tag: str = "linux_x86_64",
+) -> Path | None:
+    """Look up a matching cached wheel in prebuilt/, built/, then root cache_dir."""
+    if cache_root is None or not cache_root.exists():
+        return None
+
+    py_tag = env_info["py_tag"]
+    torch_mm = env_info.get("torch_mm") or ""
+    cu_major = env_info.get("cu_major") or ""
+    cxx11abi = env_info.get("cxx11abi") or "TRUE"
+    prebuilt_dir, built_dir = cache_subdirs(cache_root, env_info)
+
+    # 1. Exact structured directories (safe even when local build tags omit +cu/torch)
+    for folder in (prebuilt_dir, built_dir):
+        if not folder.is_dir():
+            continue
+        matches: list[tuple[tuple, Path]] = []
+        for whl in folder.glob("*.whl"):
+            tags = parse_wheel_tags(whl.name, dist_prefix)
+            if tags is None:
+                continue
+            if tags["plat_tag"] != plat_tag or not _py_compatible(tags, py_tag):
+                continue
+            if not zipfile.is_zipfile(whl):
+                continue
+            matches.append(((_parse_version(tags["base_ver"]),), whl))
+        if matches:
+            matches.sort(key=lambda item: item[0], reverse=True)
+            return matches[0][1]
+
+    # 2. Flat root directory: require full explicit tag match in filename
+    flat_assets = [{"name": p.name, "_path": p} for p in cache_root.glob("*.whl") if zipfile.is_zipfile(p)]
+    best = select_best_wheel(
+        flat_assets,
+        dist_prefix=dist_prefix,
+        py_tag=py_tag,
+        torch_mm=torch_mm,
+        cu_major=cu_major,
+        cu_mm=env_info.get("cu_mm"),
+        cxx11abi=cxx11abi,
+        plat_tag=plat_tag,
+    )
+    return best["_path"] if best is not None else None
+
+
+def download_wheel(url: str, dest_path: Path) -> Path:
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = dest_path.with_suffix(".whl.part")
+    _log(f"[download] {url} -> {dest_path}")
+    req = urllib.request.Request(url, headers={"User-Agent": "Lumine2-SM80-Colab-Installer"})
+    with urllib.request.urlopen(req, timeout=120) as resp, open(tmp_path, "wb") as out_f:
+        total = resp.headers.get("Content-Length")
+        total_bytes = int(total) if total and total.isdigit() else None
+        downloaded = 0
+        last_pct = -10
+        while True:
+            chunk = resp.read(1024 * 1024)
+            if not chunk:
+                break
+            out_f.write(chunk)
+            downloaded += len(chunk)
+            if total_bytes:
+                pct = int(downloaded * 100 / total_bytes)
+                if pct >= last_pct + 20 or downloaded == total_bytes:
+                    last_pct = pct
+                    _log(
+                        f"  ... {downloaded / (1024**2):.1f} / {total_bytes / (1024**2):.1f} MB ({pct}%)"
+                    )
+    if not zipfile.is_zipfile(tmp_path):
+        tmp_path.unlink(missing_ok=True)
+        raise RuntimeError(f"Downloaded file is not a valid wheel zip: {url}")
+    os.replace(tmp_path, dest_path)
+    return dest_path
+
+
+def _torch_wheel_index(cu_major: str, target_torch_mm: str) -> str:
+    if cu_major == "cu13":
+        return "cu130"
+    if cu_major == "cu12":
+        ver = _parse_version(target_torch_mm)
+        if ver <= _parse_version("2.5"):
+            return "cu124"
+        return "cu126"
+    return cu_major
+
+
+def maybe_align_torch(
+    cc_assets: list[dict],
+    fa_assets: list[dict],
+    env_info: dict,
+    cache_root: Path | None,
+) -> dict:
+    """Align PyTorch if either package needs installation and lacks wheels for current torch."""
+    py_tag = env_info["py_tag"]
+    torch_mm = env_info.get("torch_mm")
+    cu_major = env_info.get("cu_major")
+    cu_mm = env_info.get("cu_mm")
+    cxx11abi = env_info.get("cxx11abi", "TRUE")
+
+    if not torch_mm or not cu_major:
+        return env_info
+
+    pkgs = [
+        ("causal_conv1d", "causal_conv1d", cc_assets),
+        ("flash_attn", "flash_attn", fa_assets),
+    ]
+    needs_align = False
+    for mod_name, dist_prefix, assets in pkgs:
+        if is_module_importable(mod_name):
+            continue
+        if find_cached_wheel(cache_root, dist_prefix, env_info) is not None:
+            continue
+        if (
+            select_best_wheel(
+                assets,
+                dist_prefix=dist_prefix,
+                py_tag=py_tag,
+                torch_mm=torch_mm,
+                cu_major=cu_major,
+                cu_mm=cu_mm,
+                cxx11abi=cxx11abi,
+            )
+            is None
+        ):
+            needs_align = True
+            break
+
+    if not needs_align:
+        return env_info
+
+    target_mm = find_best_common_torch_version(cc_assets, fa_assets, py_tag=py_tag, cu_major=cu_major)
+    if target_mm is None or target_mm == torch_mm:
+        _log(
+            f"[warn] No common prebuilt wheel torch version found for ({py_tag}, {cu_major}); keeping torch {torch_mm}."
+        )
+        return env_info
+
+    whl_idx = _torch_wheel_index(cu_major, target_mm)
+    _log(
+        f"[align-torch] Current torch=={torch_mm} ({cxx11abi}) has no matching prebuilt wheels; "
+        f"installing torch=={target_mm}.* from {whl_idx} so prebuilt wheels can be used."
+    )
+    uv_pip_install(
+        [
+            "--index-url",
+            f"https://download.pytorch.org/whl/{whl_idx}",
+            f"torch=={target_mm}.*",
+            "torchvision",
+        ]
+    )
+    new_info = probe_environment()
+    _log(
+        f"[align-torch] Updated PyTorch: {new_info['torch_version']}, "
+        f"CUDA={new_info['cuda_version']}, cxx11abi={new_info['cxx11abi']}"
+    )
+    return new_info
+
+
+def install_cuda_package(
+    pkg_spec: str,
+    mod_name: str,
+    dist_prefix: str,
+    assets: list[dict],
+    env_info: dict,
+    cache_root: Path | None,
+    force_source: bool = False,
+) -> None:
+    if not force_source and is_module_importable(mod_name):
+        _log(f"[ok] {mod_name} is already importable.")
+        return
+
+    # 1. Google Drive / local wheel cache
+    if not force_source:
+        cached = find_cached_wheel(cache_root, dist_prefix, env_info)
+        if cached is not None:
+            _log(f"[cache hit] Installing {pkg_spec} from cached wheel: {cached}")
+            uv_pip_install(["--no-deps", str(cached)])
+            return
+
+    # 2. Prebuilt wheel from GitHub Releases
+    if not force_source and env_info.get("torch_mm") and env_info.get("cu_major"):
+        best_asset = select_best_wheel(
+            assets,
+            dist_prefix=dist_prefix,
+            py_tag=env_info["py_tag"],
+            torch_mm=env_info["torch_mm"],
+            cu_major=env_info["cu_major"],
+            cu_mm=env_info.get("cu_mm"),
+            cxx11abi=env_info.get("cxx11abi", "TRUE"),
+        )
+        if best_asset is not None:
+            prebuilt_dir, _ = (
+                cache_subdirs(cache_root, env_info)
+                if cache_root is not None
+                else (Path(tempfile.mkdtemp(prefix="lumine2_whl_")), Path())
+            )
+            dest_whl = prebuilt_dir / best_asset["name"]
+            if not (dest_whl.is_file() and zipfile.is_zipfile(dest_whl)):
+                download_wheel(best_asset["browser_download_url"], dest_whl)
+            _log(f"[prebuilt] Installing {pkg_spec} from {dest_whl.name}")
+            uv_pip_install(["--no-deps", str(dest_whl)])
+            return
+
+    # 3. Optimized single-arch source build + save built wheel to cache
+    cap = env_info.get("gpu_cap")
+    build_env = os.environ.copy()
+    build_env["PYTHONUNBUFFERED"] = "1"
+    if cap:
+        arch_flags = arch_env_for_capability((cap[0], cap[1]))
+        build_env.update(arch_flags)
+    max_jobs = compute_safe_max_jobs(
+        env_info["cpu_count"],
+        env_info.get("total_ram_gb"),
+        os.environ.get("MAX_JOBS"),
+    )
+    build_env["MAX_JOBS"] = str(max_jobs)
+    if dist_prefix == "causal_conv1d":
+        build_env["CAUSAL_CONV1D_FORCE_BUILD"] = "TRUE"
+
+    _log(
+        f"[source-build] Building {pkg_spec} for GPU={env_info.get('gpu_name')} "
+        f"(TORCH_CUDA_ARCH_LIST={build_env.get('TORCH_CUDA_ARCH_LIST')}, MAX_JOBS={max_jobs}) ..."
+    )
+    with tempfile.TemporaryDirectory(prefix=f"build_{dist_prefix}_") as tmp_dir:
+        _run_stream(
+            [
+                sys.executable,
+                "-m",
+                "pip",
+                "wheel",
+                "--no-build-isolation",
+                "--no-deps",
+                "-v",
+                "--wheel-dir",
+                tmp_dir,
+                pkg_spec,
+            ],
+            env=build_env,
+        )
+        built_whls = list(Path(tmp_dir).glob("*.whl"))
+        if not built_whls:
+            raise RuntimeError(f"pip wheel produced no .whl for {pkg_spec}")
+        whl_to_install = built_whls[0]
+        if cache_root is not None:
+            _, built_dir = cache_subdirs(cache_root, env_info)
+            built_dir.mkdir(parents=True, exist_ok=True)
+            cached_dest = built_dir / whl_to_install.name
+            shutil.copy2(whl_to_install, cached_dest)
+            _log(f"[cache save] Saved source-built wheel to {cached_dest}")
+            whl_to_install = cached_dest
+        uv_pip_install(["--no-deps", str(whl_to_install)])
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Fast SM80+ dependency installer for Lumine2 Server")
+    parser.add_argument(
+        "--server-dir",
+        type=Path,
+        default=Path(__file__).resolve().parents[1] / "server",
+        help="Path to server/ directory containing requirements-sm80.txt",
+    )
+    parser.add_argument(
+        "--wheel-cache-dir",
+        type=str,
+        default=DEFAULT_WHEEL_CACHE,
+        help="Directory (e.g. Google Drive) to cache/read .whl binaries. Pass '' to disable.",
+    )
+    parser.add_argument(
+        "--align-torch",
+        action="store_true",
+        help="If current PyTorch lacks prebuilt wheels for flash-attn/causal-conv1d, align PyTorch to the newest version that has both.",
+    )
+    parser.add_argument(
+        "--force-source-build",
+        action="store_true",
+        help="Bypass cache/prebuilt wheels and test single-arch source build.",
+    )
+    args = parser.parse_args(argv)
+
+    server_dir = args.server_dir.resolve()
+    req_file = server_dir / "requirements-sm80.txt"
+    if not req_file.is_file():
+        raise FileNotFoundError(f"Missing {req_file}")
+
+    cache_root = Path(args.wheel_cache_dir) if args.wheel_cache_dir else None
+
+    os.environ["PYTHONUNBUFFERED"] = "1"
+    ensure_uv()
+
+    _log("[step 1/5] Installing build helpers (packaging, ninja, wheel, setuptools) with uv ...")
+    uv_pip_install(["--upgrade", "packaging", "ninja", "wheel", "setuptools"])
+
+    env_info = probe_environment()
+    _log(
+        f"[env] py={env_info['py_tag']} torch={env_info.get('torch_version')} "
+        f"cuda={env_info.get('cuda_version')} abi={env_info.get('cxx11abi')} "
+        f"gpu={env_info.get('gpu_name')} cap={env_info.get('gpu_cap')} "
+        f"cpus={env_info['cpu_count']} ram_gb={env_info.get('total_ram_gb')}"
+    )
+
+    _log("[step 2/5] Installing requirements-sm80.txt with uv ...")
+    uv_pip_install(["-r", str(req_file)])
+
+    _log("[step 3/5] Checking Drive wheel cache and Dao-AILab GitHub Releases ...")
+    cc_assets = fetch_github_release_assets(CAUSAL_CONV1D_REPO)
+    fa_assets = fetch_github_release_assets(FLASH_ATTN_REPO)
+    _log(f"[releases] causal-conv1d assets={len(cc_assets)}, flash-attn assets={len(fa_assets)}")
+
+    if args.align_torch and not args.force_source_build:
+        env_info = maybe_align_torch(cc_assets, fa_assets, env_info, cache_root)
+
+    _log("[step 4/5] Installing causal-conv1d and flash-attn ...")
+    install_cuda_package(
+        pkg_spec="causal-conv1d>=1.4.0",
+        mod_name="causal_conv1d",
+        dist_prefix="causal_conv1d",
+        assets=cc_assets,
+        env_info=env_info,
+        cache_root=cache_root,
+        force_source=args.force_source_build,
+    )
+    install_cuda_package(
+        pkg_spec="flash-attn>=2.6.3",
+        mod_name="flash_attn",
+        dist_prefix="flash_attn",
+        assets=fa_assets,
+        env_info=env_info,
+        cache_root=cache_root,
+        force_source=args.force_source_build,
+    )
+
+    _log("[step 5/5] Installing Lumine2 server package (editable, --no-deps) ...")
+    uv_pip_install(["--no-deps", "-e", str(server_dir)])
+    _log("[done] SM80+ dependencies installed successfully.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
