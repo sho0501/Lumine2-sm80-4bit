@@ -7,7 +7,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-green?style=for-the-badge" alt="License"></a>
 </p>
 
-<p align="center"><strong>English</strong> · <a href="README.zh-CN.md">简体中文</a></p>
+<p align="center"><strong>English</strong> · <a href="README.ja.md">日本語</a> · <a href="README.zh-CN.md">简体中文</a></p>
 
 This repository is an **SM80+ & 4-bit (W4A16) fork** of [LumineResearch/Lumine2](https://github.com/LumineResearch/Lumine2) (Apache-2.0). It preserves the official real-time serving engine (**SASH** two-timescale memory, **Action Grammar**, **MTP** speculative decoding, OpenAI-compatible API, and `/health`) while porting `server/sash/` to run on **NVIDIA Ampere / Ada GPUs** (Google Colab L4 / A100, RTX 30/40 series) without breaking upstream **SM90 (H100)** or **SM120 (RTX 5090)** FP8 paths.
 
@@ -35,7 +35,7 @@ This repository is an **SM80+ & 4-bit (W4A16) fork** of [LumineResearch/Lumine2]
    - Added `DISABLE_CUDA_GRAPH=1` eager validation mode and BF16 support for `DeviceActionGrammar` and MTP draft head.
 3. **CUDA 12.x / Python 3.12 Fast Setup (`colab/install_sm80_deps.py`)**
    - Relaxed `server/pyproject.toml` to `requires-python = ">=3.11"` and added [`server/requirements-sm80.txt`](server/requirements-sm80.txt).
-   - Creates an isolated **Python 3.12 `uv venv`** (`/content/Lumine2/server/.venv`) paired with pinned PyTorch (`2.8.0+cu126`) so official pre-built `cp312` `.whl` binaries for `causal-conv1d` and `flash-attn` install cleanly without heavy source compilation, with optional Google Drive wheel caching (`/content/drive/MyDrive/lumine2/wheels`).
+   - Creates an isolated **Python 3.12 `uv venv`** (`/content/Lumine2/server/.venv`) paired with constraints-locked PyTorch (`2.8.0+cu128`) so official pre-built `cp312` `.whl` binaries for `causal-conv1d` and `flash-attn` install cleanly without heavy source compilation, with optional Google Drive wheel caching (`/content/drive/MyDrive/lumine2/wheels`).
 
 ---
 

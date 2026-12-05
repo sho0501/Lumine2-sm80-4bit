@@ -7,7 +7,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-green?style=for-the-badge" alt="开源协议"></a>
 </p>
 
-<p align="center"><a href="README.md">English</a> · <strong>简体中文</strong></p>
+<p align="center"><a href="README.md">English</a> · <a href="README.ja.md">日本語</a> · <strong>简体中文</strong></p>
 
 本仓库是 [LumineResearch/Lumine2](https://github.com/LumineResearch/Lumine2)（Apache-2.0）的 **SM80+ 与 4-bit (W4A16) 兼容分支**。在完整保留官方实时推理引擎特性（**SASH** 双时间尺度记忆、**Action Grammar** 语法约束、**MTP** 推测解码、OpenAI 兼容 API 与 `/health` 接口）的基础上，将 `server/sash/` 移植至 **NVIDIA Ampere / Ada 显卡**（Google Colab L4 / A100、RTX 30 / 40 系列），同时不破坏上游 **SM90 (H100)** 与 **SM120 (RTX 5090)** 的 FP8 推理路径。
 
@@ -35,7 +35,7 @@
    - 新增 `DISABLE_CUDA_GRAPH=1` Eager 调试模式，并为 `DeviceActionGrammar` 与 MTP 草稿头补齐 BF16 路径。
 3. **CUDA 12.x / Python 3.12 极速部署（`colab/install_sm80_deps.py`）**
    - 将 `server/pyproject.toml` 放宽至 `requires-python = ">=3.11"` 并提供 [`server/requirements-sm80.txt`](server/requirements-sm80.txt)。
-   - 通过 `uv venv --python 3.12` 创建隔离虚拟环境（`/content/Lumine2/server/.venv`），配合锁定版本的 PyTorch（`2.8.0+cu126`），直接下载官方预编译的 `cp312` `.whl`（`causal-conv1d` 与 `flash-attn`）跳过耗时源码编译，并支持 Google Drive 本地 `.whl` 缓存（`/content/drive/MyDrive/lumine2/wheels`）。
+   - 通过 `uv venv --python 3.12` 创建隔离虚拟环境（`/content/Lumine2/server/.venv`），配合 constraints 严格锁定的 PyTorch（`2.8.0+cu128`），直接下载官方预编译的 `cp312` `.whl`（`causal-conv1d` 与 `flash-attn`）跳过耗时源码编译，并支持 Google Drive 本地 `.whl` 缓存（`/content/drive/MyDrive/lumine2/wheels`）。
 
 ---
 

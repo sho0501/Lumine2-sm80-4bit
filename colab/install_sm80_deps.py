@@ -4,9 +4,11 @@
 Features:
 1. Creates or reuses an isolated Python 3.12 ``uv venv`` (avoiding Python 3.13
    ABI misses where prebuilt wheels are unavailable).
-2. Pins a PyTorch + CUDA combination (default ``torch==2.8.0``, ``cu126``) that
+2. Pins a PyTorch + CUDA combination (default ``torch==2.8.0``, ``cu128``) that
    has verified official prebuilt ``cp312`` wheels on GitHub Releases for both
-   ``Dao-AILab/causal-conv1d`` and ``Dao-AILab/flash-attention``.
+   ``Dao-AILab/causal-conv1d`` and ``Dao-AILab/flash-attention``, and locks
+   ``torch`` / ``torchvision`` with a ``uv pip install -c constraints.txt`` file
+   so subsequent dependency resolution never upgrades or overwrites PyTorch.
 3. Caches downloaded or source-built ``.whl`` files under Google Drive
    (default ``/content/drive/MyDrive/lumine2/wheels``) for near-instant reuse.
 4. On source-build fallback, restricts compilation to the active GPU arch only
@@ -378,6 +380,7 @@ info = {
     "py_tag": f"cp{sys.version_info.major}{sys.version_info.minor}",
     "py_version": f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}",
     "torch_version": None,
+    "torchvision_version": None,
     "torch_mm": None,
     "cuda_version": None,
     "cu_major": None,
@@ -406,6 +409,11 @@ try:
         info["gpu_name"] = torch.cuda.get_device_name(0)
 except Exception as exc:
     info["torch_error"] = str(exc)
+try:
+    import torchvision
+    info["torchvision_version"] = torchvision.__version__
+except Exception:
+    pass
 print(json.dumps(info))
 """
     target = str(python_bin) if python_bin is not None else sys.executable
@@ -419,11 +427,40 @@ print(json.dumps(info))
 def is_module_importable(module_name: str, python_bin: Path | None = None) -> bool:
     target = str(python_bin) if python_bin is not None else sys.executable
     proc = subprocess.run(
-        [target, "-c", f"import {module_name}"],
+        [target, "-c", f"import torch, {module_name}"],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
     return proc.returncode == 0
+
+
+def write_torch_constraints(env_info: dict, path: Path) -> Path:
+    """Write exact torch/torchvision version constraints so uv cannot overwrite them."""
+    lines: list[str] = []
+    if env_info.get("torch_version"):
+        lines.append(f"torch=={env_info['torch_version']}")
+    if env_info.get("torchvision_version"):
+        lines.append(f"torchvision=={env_info['torchvision_version']}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
+    return path
+
+
+def verify_torch_match(before: dict, after: dict) -> None:
+    """Fail loudly if dependency installation altered PyTorch / CUDA / C++11 ABI."""
+    keys = ("torch_mm", "cu_major", "cxx11abi")
+    diffs = {
+        k: (before.get(k), after.get(k))
+        for k in keys
+        if before.get(k) != after.get(k)
+    }
+    if diffs:
+        raise RuntimeError(
+            "PyTorch environment drifted during dependency installation! "
+            f"before=(torch={before.get('torch_version')}, cuda={before.get('cuda_version')}, abi={before.get('cxx11abi')}) vs "
+            f"after=(torch={after.get('torch_version')}, cuda={after.get('cuda_version')}, abi={after.get('cxx11abi')}); "
+            f"diffs={diffs}"
+        )
 
 
 def fetch_github_release_assets(repo: str, per_page: int = 100) -> list[dict]:
@@ -750,8 +787,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--cuda-index",
         type=str,
-        default="cu126",
-        help="PyTorch CUDA wheel index tag (default: cu126).",
+        default="cu128",
+        help="PyTorch CUDA wheel index tag (default: cu128).",
     )
     parser.add_argument(
         "--pin-torch",
@@ -794,21 +831,42 @@ def main(argv: list[str] | None = None) -> int:
         force_reinstall=args.pin_torch,
     )
 
-    _log("[step 2/6] Installing build helpers (packaging, ninja, wheel, setuptools, pip) with uv ...")
-    uv_pip_install(
-        ["--upgrade", "pip", "packaging", "ninja", "wheel", "setuptools"],
-        python_bin=python_bin,
-    )
+    with tempfile.TemporaryDirectory(prefix="lumine2_constraints_") as tmp_cdir:
+        constraints_file = write_torch_constraints(env_info, Path(tmp_cdir) / "torch-constraints.txt")
+        _log(f"[constraints] Locked PyTorch packages:\n{constraints_file.read_text(encoding='utf-8').strip()}")
+        constraint_args = [
+            "-c",
+            str(constraints_file),
+            "--extra-index-url",
+            f"https://download.pytorch.org/whl/{args.cuda_index}",
+            "--index-strategy",
+            "unsafe-best-match",
+        ]
 
-    _log("[step 3/6] Installing requirements-sm80.txt with uv ...")
-    uv_pip_install(["-r", str(req_file)], python_bin=python_bin)
+        _log("[step 2/6] Installing build helpers (packaging, ninja, wheel, setuptools, pip) with uv ...")
+        uv_pip_install(
+            [*constraint_args, "--upgrade", "pip", "packaging", "ninja", "wheel", "setuptools"],
+            python_bin=python_bin,
+        )
+
+        _log("[step 3/6] Installing requirements-sm80.txt with uv (torch constraints enforced) ...")
+        uv_pip_install([*constraint_args, "-r", str(req_file)], python_bin=python_bin)
+
+    _log("[re-probe] Inspecting actual .venv torch/CUDA/ABI after dependency installation ...")
+    post_env_info = probe_environment(python_bin)
+    _log(
+        f"[env-post] py={post_env_info['py_tag']} torch={post_env_info.get('torch_version')} "
+        f"cuda={post_env_info.get('cuda_version')} abi={post_env_info.get('cxx11abi')} "
+        f"gpu={post_env_info.get('gpu_name')}"
+    )
+    verify_torch_match(env_info, post_env_info)
 
     _log("[step 4/6] Installing causal-conv1d and flash-attn (cache -> pinned wheel -> fallback) ...")
     install_cuda_package(
         pkg_spec="causal-conv1d>=1.4.0",
         mod_name="causal_conv1d",
         dist_prefix="causal_conv1d",
-        env_info=env_info,
+        env_info=post_env_info,
         cache_root=cache_root,
         python_bin=python_bin,
         release_repo=CAUSAL_CONV1D_REPO,
@@ -818,7 +876,7 @@ def main(argv: list[str] | None = None) -> int:
         pkg_spec="flash-attn>=2.6.3",
         mod_name="flash_attn",
         dist_prefix="flash_attn",
-        env_info=env_info,
+        env_info=post_env_info,
         cache_root=cache_root,
         python_bin=python_bin,
         release_repo=FLASH_ATTN_REPO,

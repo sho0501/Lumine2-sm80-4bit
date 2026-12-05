@@ -137,6 +137,36 @@ class TestColabInstaller(unittest.TestCase):
             )
             self.assertEqual(MOD.find_cached_wheel(root, "flash_attn", env_info), flat_ok)
 
+            # Drifted runtime (e.g. torch 2.15 + cu13) must NOT hit torch2.7/2.8 cu12 cache
+            env_drifted = dict(env_info, torch_mm="2.15", cu_major="cu13", cu_mm="cu132")
+            self.assertIsNone(MOD.find_cached_wheel(root, "causal_conv1d", env_drifted))
+            self.assertIsNone(MOD.find_cached_wheel(root, "flash_attn", env_drifted))
+
+    def test_write_torch_constraints_and_verify_match(self):
+        before = {
+            "torch_version": "2.8.0+cu128",
+            "torchvision_version": "0.23.0+cu128",
+            "torch_mm": "2.8",
+            "cuda_version": "12.8",
+            "cu_major": "cu12",
+            "cxx11abi": "TRUE",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            cpath = MOD.write_torch_constraints(before, Path(tmp) / "c.txt")
+            content = cpath.read_text(encoding="utf-8")
+            self.assertIn("torch==2.8.0+cu128", content)
+            self.assertIn("torchvision==0.23.0+cu128", content)
+
+        MOD.verify_torch_match(before, dict(before))
+
+        drifted = dict(before, torch_version="2.15.0+cu132", torch_mm="2.15", cu_major="cu13")
+        with self.assertRaises(RuntimeError):
+            MOD.verify_torch_match(before, drifted)
+
+        abi_drifted = dict(before, cxx11abi="FALSE")
+        with self.assertRaises(RuntimeError):
+            MOD.verify_torch_match(before, abi_drifted)
+
     def test_get_pinned_prebuilt_wheel(self):
         cc = MOD.get_pinned_prebuilt_wheel("causal_conv1d", "cp312", "cu12", "2.8", "TRUE")
         fa = MOD.get_pinned_prebuilt_wheel("flash_attn", "cp312", "cu12", "2.8", "TRUE")
