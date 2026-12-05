@@ -791,6 +791,7 @@ def quantize_model(args: argparse.Namespace) -> None:
         str(source_dir),
         torch_dtype=torch.bfloat16,
         device_map="cpu",
+        low_cpu_mem_usage=True,
         local_files_only=True,
     )
     lm_cfg = getattr(model.config, "text_config", model.config)
@@ -804,6 +805,7 @@ def quantize_model(args: argparse.Namespace) -> None:
         max_seq_len=args.max_seq_len,
         calib_source=args.calib_source,
     )
+    gc.collect()
 
     recipe = _build_llmcompressor_recipe(args.method, args.group_size, ignore_patterns)
     print(
@@ -820,6 +822,8 @@ def quantize_model(args: argparse.Namespace) -> None:
         num_calibration_samples=len(calib_ds),
         pipeline="sequential",
     )
+    del calib_ds
+    gc.collect()
 
     print(f"[save] Saving quantized checkpoint (save_compressed=True) to {output_dir} ...", flush=True)
     model.save_pretrained(str(output_dir), save_compressed=True)

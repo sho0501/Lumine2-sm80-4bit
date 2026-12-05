@@ -258,3 +258,6 @@ execution_data/
 # Operating system files
 .DS_Store
 Thumbs.db
+
+# Local-only scripts (Modal, personal tools) — never commit
+local_tools/
