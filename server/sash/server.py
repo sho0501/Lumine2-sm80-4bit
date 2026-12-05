@@ -70,8 +70,21 @@ try:
     from torchvision.io import decode_jpeg as _tv_decode_jpeg
 except Exception:
     _tv_decode_jpeg = None
+try:
+    from torchvision.transforms.v2 import functional as _tv_f
+    from torchvision.transforms import InterpolationMode as _InterpolationMode
+except Exception:
+    try:
+        from torchvision.transforms import functional as _tv_f
+        from torchvision.transforms import InterpolationMode as _InterpolationMode
+    except Exception:
+        _tv_f = None
+        _InterpolationMode = None
 from transformers import AutoProcessor
-from transformers.image_processing_utils_fast import SizeDict
+try:
+    from transformers.image_processing_utils_fast import SizeDict
+except Exception:
+    SizeDict = None
 from transformers.models.qwen2_vl.image_processing_qwen2_vl import smart_resize as _smart_resize
 
 from sash import ENGINE, engine
@@ -199,13 +212,21 @@ _ps = _ms = _tps = 0           # patch, merge and temporal patch sizes
 _ev: list = []                 # pre-allocated CUDA timing events, reused every request
 
 
+def _load_processor(model_path: str):
+    """Load AutoProcessor preferring use_fast=True (Qwen2VLImageProcessorFast) when supported."""
+    try:
+        return AutoProcessor.from_pretrained(model_path, use_fast=True)
+    except Exception:
+        return AutoProcessor.from_pretrained(model_path)
+
+
 def init_engine() -> None:
     """Load weights, build the CUDA-graph executor and warm it up (TP rank 0)."""
     global _weights, _executor, _processor, _ip, _ps, _ms, _tps, _ev
     print(f"Loading weights from {MODEL_PATH} ...", flush=True)
     _weights = engine.load_weights(MODEL_PATH)
     _executor = GraphExecutor(_weights)
-    _processor = AutoProcessor.from_pretrained(MODEL_PATH)
+    _processor = _load_processor(MODEL_PATH)
     _ip = _processor.image_processor
     _ps, _ms, _tps = _ip.patch_size, _ip.merge_size, _ip.temporal_patch_size
     _ev = [torch.cuda.Event(enable_timing=True) for _ in range(5)]
@@ -562,6 +583,93 @@ def _parse_user_content(content) -> tuple[str, tuple[bytes, bool] | None]:
     return text, image
 
 
+def _ip_min_max_pixels(ip) -> tuple[int, int]:
+    """Read (min_pixels, max_pixels) from fast or slow Qwen2VL/Qwen3VL image processors."""
+    size = getattr(ip, "size", None) or {}
+    if isinstance(size, dict) and "shortest_edge" in size and "longest_edge" in size:
+        return int(size["shortest_edge"]), int(size["longest_edge"])
+    return int(getattr(ip, "min_pixels", 56 * 56)), int(getattr(ip, "max_pixels", 28 * 28 * 1280))
+
+
+def _resolve_tv_and_pil_resample(resample) -> tuple[object | None, int]:
+    if _InterpolationMode is not None and isinstance(resample, _InterpolationMode):
+        pil_map = {
+            _InterpolationMode.NEAREST: Image.NEAREST,
+            _InterpolationMode.BILINEAR: Image.BILINEAR,
+            _InterpolationMode.BICUBIC: Image.BICUBIC,
+        }
+        return resample, pil_map.get(resample, Image.BICUBIC)
+    val = getattr(resample, "value", resample)
+    if isinstance(val, str):
+        key = val.strip().lower()
+        str_map = {"nearest": 0, "lanczos": 1, "bilinear": 2, "bicubic": 3}
+        code = str_map.get(key, 3)
+    else:
+        try:
+            code = int(val)
+        except Exception:
+            code = 3
+    if code == 1:
+        return None, Image.LANCZOS
+    if _InterpolationMode is not None:
+        tv_map = {
+            0: _InterpolationMode.NEAREST,
+            2: _InterpolationMode.BILINEAR,
+            3: _InterpolationMode.BICUBIC,
+        }
+        pil_map = {0: Image.NEAREST, 2: Image.BILINEAR, 3: Image.BICUBIC}
+        return tv_map.get(code, _InterpolationMode.BICUBIC), pil_map.get(code, Image.BICUBIC)
+    pil_map = {0: Image.NEAREST, 1: Image.LANCZOS, 2: Image.BILINEAR, 3: Image.BICUBIC}
+    return None, pil_map.get(code, Image.BICUBIC)
+
+
+def _resize_image_tensor(t: torch.Tensor, rh: int, rw: int) -> torch.Tensor:
+    """Resize [1, C, H, W] CPU tensor using fast processor, torchvision, or PIL fallback."""
+    resample = getattr(_ip, "resample", 3) if _ip is not None else 3
+    tv_interp, pil_resample = _resolve_tv_and_pil_resample(resample)
+    if _ip is not None and SizeDict is not None and hasattr(_ip, "resize"):
+        try:
+            kw = {"interpolation": tv_interp} if tv_interp is not None else {"resample": resample}
+            res = _ip.resize(image=t, size=SizeDict(height=rh, width=rw), **kw)
+            if isinstance(res, torch.Tensor) and res.shape[-2:] == (rh, rw):
+                return res
+        except (TypeError, AttributeError, ValueError):
+            pass
+    if _tv_f is not None and tv_interp is not None:
+        return _tv_f.resize(t, [rh, rw], interpolation=tv_interp, antialias=True)
+    pil = Image.fromarray(t[0].permute(1, 2, 0).contiguous().cpu().numpy())
+    pil = pil.resize((rw, rh), resample=pil_resample)
+    return torch.from_numpy(np.asarray(pil)).permute(2, 0, 1).unsqueeze(0)
+
+
+def _rescale_and_normalize_tensor(t: torch.Tensor) -> torch.Tensor:
+    """Rescale and normalize [1, C, H, W] image tensor identically across fast/slow processors."""
+    do_rescale = getattr(_ip, "do_rescale", True) if _ip is not None else True
+    rescale_factor = getattr(_ip, "rescale_factor", 1.0 / 255.0) if _ip is not None else (1.0 / 255.0)
+    do_normalize = getattr(_ip, "do_normalize", True) if _ip is not None else True
+    image_mean = getattr(_ip, "image_mean", (0.5, 0.5, 0.5)) if _ip is not None else (0.5, 0.5, 0.5)
+    image_std = getattr(_ip, "image_std", (0.5, 0.5, 0.5)) if _ip is not None else (0.5, 0.5, 0.5)
+    if _ip is not None and hasattr(_ip, "rescale_and_normalize"):
+        try:
+            res = _ip.rescale_and_normalize(t, do_rescale, rescale_factor,
+                                            do_normalize, image_mean, image_std)
+            if isinstance(res, torch.Tensor):
+                return res
+        except (TypeError, AttributeError):
+            pass
+    if do_rescale and do_normalize:
+        mean = torch.tensor(image_mean, dtype=torch.float32, device=t.device).view(1, -1, 1, 1) * (1.0 / rescale_factor)
+        std = torch.tensor(image_std, dtype=torch.float32, device=t.device).view(1, -1, 1, 1) * (1.0 / rescale_factor)
+        return (t.to(dtype=torch.float32) - mean) / std
+    if do_normalize:
+        mean = torch.tensor(image_mean, dtype=torch.float32, device=t.device).view(1, -1, 1, 1)
+        std = torch.tensor(image_std, dtype=torch.float32, device=t.device).view(1, -1, 1, 1)
+        return (t.to(dtype=torch.float32) - mean) / std
+    if do_rescale:
+        return t.to(dtype=torch.float32) * rescale_factor
+    return t.to(dtype=torch.float32)
+
+
 def _predecode_user_image_cpu(user_msg: dict) -> dict | None:
     """CPU base64 + JPEG decode + bicubic resize, safe to run outside _inference_lock."""
     if config.get_bool("VISION_FEATURE_CACHE") or not isinstance(user_msg, dict):
@@ -580,12 +688,13 @@ def _predecode_user_image_cpu(user_msg: dict) -> dict | None:
             pil = Image.open(io.BytesIO(raw)).convert("RGB")
             t = torch.from_numpy(np.asarray(pil)).permute(2, 0, 1).unsqueeze(0)
         h, w = t.shape[-2:]
+        min_pixels, max_pixels = _ip_min_max_pixels(_ip)
         rh, rw = _smart_resize(
             h, w, factor=_ps * _ms,
-            min_pixels=_ip.size["shortest_edge"],
-            max_pixels=_ip.size["longest_edge"],
+            min_pixels=min_pixels,
+            max_pixels=max_pixels,
         )
-        t_cpu = _ip.resize(image=t, size=SizeDict(height=rh, width=rw), resample=_ip.resample)
+        t_cpu = _resize_image_tensor(t, rh, rw)
         return {
             "source_content": user_msg.get("content"),
             "raw": raw,
@@ -633,14 +742,14 @@ def _image_preprocess(raw: bytes, is_jpeg: bool) -> tuple[torch.Tensor, torch.Te
             pil = Image.open(io.BytesIO(raw)).convert("RGB")
             t   = torch.from_numpy(np.asarray(pil)).permute(2, 0, 1).unsqueeze(0)   # [1,C,H,W] u8
         h, w   = t.shape[-2:]
+        min_pixels, max_pixels = _ip_min_max_pixels(_ip)
         rh, rw = _smart_resize(h, w, factor=_ps * _ms,
-                               min_pixels=_ip.size["shortest_edge"],
-                               max_pixels=_ip.size["longest_edge"])
-        t = _ip.resize(image=t, size=SizeDict(height=rh, width=rw), resample=_ip.resample)
+                               min_pixels=min_pixels,
+                               max_pixels=max_pixels)
+        t = _resize_image_tensor(t, rh, rw)
 
     t = t.to(DEVICE, non_blocking=True)
-    t = _ip.rescale_and_normalize(t, _ip.do_rescale, _ip.rescale_factor,
-                                  _ip.do_normalize, _ip.image_mean, _ip.image_std)
+    t = _rescale_and_normalize_tensor(t)
     bs, ch = t.shape[:2]
     nH, nW = rh // _ps, rw // _ps
     p = (t.reshape(bs, ch, nH // _ms, _ms, _ps, nW // _ms, _ms, _ps)
