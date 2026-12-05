@@ -66,7 +66,12 @@ from sash.kernels.w4a16_marlin import (
     dequantize_int8_weight,
     detect_weight_quant,
     embed_lookup,
+    fused_add_gemma_rms_norm_fp8_tensor_pad16,
     fused_rms_norm_gated_bf16,
+    fused_rms_norm_gated_fp8_tensor_pad16,
+    fused_sigmoid_mul_fp8_tensor_pad16,
+    fused_silu_mul_fp8_tensor_pad16,
+    gemma_rms_norm_fp8_tensor_pad16,
     load_quant_config,
     resolve_embed_tokens_cpu,
     resolve_vit_weight_dtype,
@@ -1027,10 +1032,23 @@ def _prof_end(ex, name: str, ev0) -> None:
     ex._prefill_prof_records.append((name, ev0, ev1))
 
 
-def attn_prefill_w4a16(h, lw, ex, i, rope_cos, rope_sin, kv_start):
-    B, T, _ = h.shape
+def attn_prefill_w4a16(
+    h_bf16, lw, ex, i, rope_cos, rope_sin, kv_start, *,
+    h_fp8=None, h_sa=None, orig_shape=None,
+):
+    if orig_shape is None:
+        orig_shape = h_bf16.shape
+    B, T = orig_shape[0], orig_shape[1]
+    m_tokens = B * T
     ev = _prof_begin(ex)
-    qkv = lw.qkv_w4(h)
+    qkv = (
+        lw.qkv_w4.forward_fp8_tensor(h_fp8, h_sa, m_tokens, orig_shape)
+        if h_fp8 is not None
+        else lw.qkv_w4(h_bf16)
+    )
+    _prof_end(ex, "attn_qkv_ms", ev)
+
+    ev = _prof_begin(ex)
     v = qkv[..., (LOCAL_Q_HEADS * 2 + LOCAL_KV_HEADS) * HEAD_DIM:].view(B, T, LOCAL_KV_HEADS, HEAD_DIM)
     ROT_HALF = ROT_DIMS // 2
     q, k, gate = fused_qk_norm_rope_prefill(
@@ -1038,26 +1056,43 @@ def attn_prefill_w4a16(h, lw, ex, i, rope_cos, rope_sin, kv_start):
         rope_cos[:, :ROT_HALF], rope_sin[:, :ROT_HALF],
         Q_HEADS=LOCAL_Q_HEADS, KV_HEADS=LOCAL_KV_HEADS, HEAD_DIM=HEAD_DIM, ROT_HALF=ROT_HALF,
     )
-    _prof_end(ex, "attn_proj_ms", ev)
-    ev = _prof_begin(ex)
+    _prof_end(ex, "attn_rope_ms", ev)
+
+    split_kv_prof = (
+        getattr(ex.kv_backend, "kind", None) == "paged_fp8"
+        and not getattr(ex.kv_backend, "uses_sm120_prefill", False)
+    )
+    ev = None if split_kv_prof else _prof_begin(ex)
     out = ex.kv_backend.prefill_attn(
         ex, i, q.view(B, T, LOCAL_Q_HEADS, HEAD_DIM), k.view(B, T, LOCAL_KV_HEADS, HEAD_DIM), v, kv_start
     )
-    _prof_end(ex, "attn_fa_ms", ev)
+    if ev is not None:
+        _prof_end(ex, "attn_fa_ms", ev)
+
+    use_o_fp8 = m_tokens >= 64 and getattr(lw.o_w4, "_prefill_fp8_w", None) is not None
     ev = _prof_begin(ex)
-    gate_out = fused_sigmoid_mul_bf16(out.reshape(B, T, -1), gate.view(B, T, -1))
-    res = lw.o_w4(gate_out)
-    _prof_end(ex, "attn_proj_ms", ev)
+    if use_o_fp8:
+        go_fp8, go_sa = fused_sigmoid_mul_fp8_tensor_pad16(out.reshape(B, T, -1), gate.view(B, T, -1))
+        res = lw.o_w4.forward_fp8_tensor(go_fp8, go_sa, m_tokens, orig_shape)
+    else:
+        gate_out = fused_sigmoid_mul_bf16(out.reshape(B, T, -1), gate.view(B, T, -1))
+        res = lw.o_w4(gate_out)
+    _prof_end(ex, "attn_o_ms", ev)
     return res
 
 
-def dn_prefill_w4a16(h, lw, ex, i):
-    B, T, _ = h.shape
+def dn_prefill_w4a16(h_bf16, lw, ex, i, *, h_fp8=None, h_sa=None):
+    B, T, _ = h_bf16.shape
+    m_tokens = B * T
     qk_inner = LOCAL_DN_KEY_HEADS * DN_DIM
     v_inner = LOCAL_DN_VAL_HEADS * DN_DIM
     ev = _prof_begin(ex)
-    qkvz = lw.in_qkvz_w4(h)
-    ba = F.linear(h, lw.in_ba_bf16)
+    qkvz = (
+        lw.in_qkvz_w4.forward_fp8_tensor(h_fp8, h_sa, m_tokens, h_bf16.shape)
+        if h_fp8 is not None
+        else lw.in_qkvz_w4(h_bf16)
+    )
+    ba = F.linear(h_bf16, lw.in_ba_bf16)
     iqkv, iz, ib = lw.in_split
     qkv, z = qkvz.split([iqkv, iz], dim=-1)
     b, a = ba.split([ib, ib], dim=-1)
@@ -1097,11 +1132,24 @@ def dn_prefill_w4a16(h, lw, ex, i):
     rec_in.copy_(state)
     _prof_end(ex, "gdn_chunk_ms", ev)
 
+    use_out_fp8 = m_tokens >= 64 and getattr(lw.out_w4, "_prefill_fp8_w", None) is not None
     ev = _prof_begin(ex)
     z4d = z.view(B, T, LOCAL_DN_VAL_HEADS, DN_DIM)
+    if use_out_fp8:
+        gated_fp8, gated_sa = fused_rms_norm_gated_fp8_tensor_pad16(
+            out.reshape(m_tokens, LOCAL_DN_VAL_HEADS, DN_DIM),
+            z4d.reshape(m_tokens, LOCAL_DN_VAL_HEADS, DN_DIM),
+            lw.normw,
+        )
+        _prof_end(ex, "gdn_norm_ms", ev)
+        ev = _prof_begin(ex)
+        res = lw.out_w4.forward_fp8_tensor(gated_fp8, gated_sa, m_tokens, (B, T, v_inner))
+        _prof_end(ex, "gdn_out_ms", ev)
+        return res
+
     gated = _rms_norm_gated_bf16(
-        out.reshape(B * T, LOCAL_DN_VAL_HEADS, DN_DIM),
-        z4d.reshape(B * T, LOCAL_DN_VAL_HEADS, DN_DIM),
+        out.reshape(m_tokens, LOCAL_DN_VAL_HEADS, DN_DIM),
+        z4d.reshape(m_tokens, LOCAL_DN_VAL_HEADS, DN_DIM),
         lw.normw,
     )
     _prof_end(ex, "gdn_norm_ms", ev)
@@ -1113,28 +1161,74 @@ def dn_prefill_w4a16(h, lw, ex, i):
 
 
 def _prefill_layers_w4a16(x, ex, rope_cos, rope_sin, kv_start):
+    B, T, _ = x.shape
+    m_tokens = B * T
+    fp8_pf = m_tokens >= 64
     prev_down = None
     for i, lw in enumerate(ex.w.layers):
+        is_attn = i in ATTN_LAYERS
+        in_proj = lw.qkv_w4 if is_attn else lw.in_qkvz_w4
+        use_norm1_fp8 = fp8_pf and getattr(in_proj, "_prefill_fp8_w", None) is not None
         ev = _prof_begin(ex)
-        if prev_down is None:
-            h = gemma_rms_norm(x, lw.norm1)
+        if use_norm1_fp8:
+            if prev_down is None:
+                res_n1 = gemma_rms_norm_fp8_tensor_pad16(x, lw.norm1, return_bf16=not is_attn)
+            else:
+                res_n1 = fused_add_gemma_rms_norm_fp8_tensor_pad16(
+                    x, prev_down, lw.norm1, return_bf16=not is_attn
+                )
+            if is_attn:
+                h_fp8, h_sa = res_n1
+                h_bf16 = None
+            else:
+                h_bf16, h_fp8, h_sa = res_n1
         else:
-            h = fused_add_gemma_rms_norm(x, prev_down, lw.norm1)
+            if prev_down is None:
+                h_bf16 = gemma_rms_norm(x, lw.norm1)
+            else:
+                h_bf16 = fused_add_gemma_rms_norm(x, prev_down, lw.norm1)
+            h_fp8 = h_sa = None
         _prof_end(ex, "norm_ms", ev)
-        h_res = (attn_prefill_w4a16(h, lw, ex, i, rope_cos, rope_sin, kv_start)
-                 if i in ATTN_LAYERS else dn_prefill_w4a16(h, lw, ex, i))
+
+        if is_attn:
+            h_res = attn_prefill_w4a16(
+                h_bf16, lw, ex, i, rope_cos, rope_sin, kv_start,
+                h_fp8=h_fp8, h_sa=h_sa, orig_shape=x.shape,
+            )
+        else:
+            h_res = dn_prefill_w4a16(h_bf16, lw, ex, i, h_fp8=h_fp8, h_sa=h_sa)
+
+        use_gateup_fp8 = fp8_pf and getattr(lw.gateup_w4, "_prefill_fp8_w", None) is not None
         ev = _prof_begin(ex)
-        h2 = fused_add_gemma_rms_norm(x, h_res, lw.norm2)
+        if use_gateup_fp8:
+            h2_fp8, h2_sa = fused_add_gemma_rms_norm_fp8_tensor_pad16(x, h_res, lw.norm2)
+        else:
+            h2 = fused_add_gemma_rms_norm(x, h_res, lw.norm2)
         _prof_end(ex, "norm_ms", ev)
+
         ev = _prof_begin(ex)
-        gu = lw.gateup_w4(h2)
+        gu = (
+            lw.gateup_w4.forward_fp8_tensor(h2_fp8, h2_sa, m_tokens, x.shape)
+            if use_gateup_fp8
+            else lw.gateup_w4(h2)
+        )
         _prof_end(ex, "mlp_gateup_ms", ev)
+
+        use_down_fp8 = fp8_pf and getattr(lw.down_w4, "_prefill_fp8_w", None) is not None
         ev = _prof_begin(ex)
         gate, up = gu.chunk(2, dim=-1)
-        act = fused_silu_mul_bf16(gate, up)
+        if use_down_fp8:
+            act_fp8, act_sa = fused_silu_mul_fp8_tensor_pad16(gate, up)
+        else:
+            act = fused_silu_mul_bf16(gate, up)
         _prof_end(ex, "mlp_act_ms", ev)
+
         ev = _prof_begin(ex)
-        prev_down = lw.down_w4(act)
+        prev_down = (
+            lw.down_w4.forward_fp8_tensor(act_fp8, act_sa, m_tokens, x.shape)
+            if use_down_fp8
+            else lw.down_w4(act)
+        )
         _prof_end(ex, "mlp_down_ms", ev)
     if prev_down is not None:
         ev = _prof_begin(ex)
@@ -2014,6 +2108,12 @@ class GraphExecutor:
         self._prefill_prof_pool = []
         self._prefill_prof_records = None
         self._prefill_prof_idx = 0
+
+    def prof_begin(self):
+        return _prof_begin(self)
+
+    def prof_end(self, name: str, ev0) -> None:
+        _prof_end(self, name, ev0)
 
     def collect_prefill_profile(self) -> dict[str, float] | None:
         """Aggregate per-stage CUDA event elapsed times (call after device sync)."""

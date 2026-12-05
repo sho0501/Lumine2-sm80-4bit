@@ -256,43 +256,54 @@ class PagedFP8Backend(KVCacheBackend):
         kc, vc = ex.kv[layer_idx]
         T = q.shape[1]
         end = kv_start + T
+        if not self.uses_sm120_prefill:
+            prof_begin = getattr(ex, "prof_begin", None)
+            prof_end = getattr(ex, "prof_end", None)
+            ev = prof_begin() if prof_begin is not None else None
+            _pkv.paged_append_kv_bf16_to_fp8(kc, vc, kv_start, k_new, v_new)
+            if ev is not None:
+                prof_end("attn_kv_append_ms", ev)
+            ev = prof_begin() if prof_begin is not None else None
+            k_all, v_all = _pkv.paged_gather_kv_fp8_to_bf16(kc, vc, 0, end)
+            if ev is not None:
+                prof_end("attn_kv_gather_ms", ev)
+            ev = prof_begin() if prof_begin is not None else None
+            out = flash_attn_func(q, k_all, v_all, causal=True)
+            if ev is not None:
+                prof_end("attn_fa2_ms", ev)
+            return out
         if layer_idx == ex.kv_first_attn:
             ex._pf_fi = _pkv._tok_flat(kv_start, T, self.kv_heads, _pkv.PAGE_SIZE, k_new.device)
             ex._pf_cu_q[1] = T
             ex.kv_seqlens.fill_(end)
-            if self.uses_sm120_prefill:
-                b = ex._pkv_split_bounds(
-                    [T], [end], self.q_heads, True, _pkv.PAGE_SIZE,
-                    ex._sm_count, 0, 1 << 30, ex._pkv_gqa_pack(self.q_heads, self.kv_heads, 128),
-                )
-                nt = (end + _pkv.PAGE_SIZE - 1) // _pkv.PAGE_SIZE
-                pts = b[0] if b is not None else [0, nt]
-                ex._pf_ranges = torch.tensor(
-                    [[pts[c], pts[c + 1]] for c in range(len(pts) - 1)],
-                    dtype=torch.int32, device=k_new.device,
-                )
+            b = ex._pkv_split_bounds(
+                [T], [end], self.q_heads, True, _pkv.PAGE_SIZE,
+                ex._sm_count, 0, 1 << 30, ex._pkv_gqa_pack(self.q_heads, self.kv_heads, 128),
+            )
+            nt = (end + _pkv.PAGE_SIZE - 1) // _pkv.PAGE_SIZE
+            pts = b[0] if b is not None else [0, nt]
+            ex._pf_ranges = torch.tensor(
+                [[pts[c], pts[c + 1]] for c in range(len(pts) - 1)],
+                dtype=torch.int32, device=k_new.device,
+            )
         _pkv.paged_append(kc, None, k_new[0].to(torch.float8_e4m3fn), fi=ex._pf_fi)
         _pkv.paged_append(vc, None, v_new[0].to(torch.float8_e4m3fn), fi=ex._pf_fi)
-        if self.uses_sm120_prefill:
-            qf = q[0].to(torch.float8_e4m3fn)
-            nc = ex._pf_ranges.shape[0]
-            need = T * nc
-            if ex._pf_o_scratch is None or ex._pf_o_scratch.shape[0] < need:
-                ex._pf_o_scratch = torch.empty(need, self.q_heads, self.head_dim,
-                                               device=q.device, dtype=self.dtype)
-                ex._pf_lse_scratch = torch.empty(need, self.q_heads,
-                                                 device=q.device, dtype=torch.float32)
-            o = ex._pf_o_scratch[:need]
-            lse = ex._pf_lse_scratch[:need]
-            ex._sm120_paged_prefill(
-                qf, kc, vc, o, block_tables=ex.kv_block_tables,
-                seqlens_kv=ex.kv_seqlens, cu_seqlens_q=ex._pf_cu_q, is_causal=True,
-                sm_scale=self.sm_scale, max_seqlen_q=T, kv_tile_ranges=ex._pf_ranges, lse=lse,
-            )
-            return o.unsqueeze(0) if nc == 1 else _pkv.merge_split_kv(o, lse, T, nc)
-        k_all = _pkv.paged_gather_tokens(kc, 0, end).to(self.dtype)
-        v_all = _pkv.paged_gather_tokens(vc, 0, end).to(self.dtype)
-        return flash_attn_func(q, k_all, v_all, causal=True)
+        qf = q[0].to(torch.float8_e4m3fn)
+        nc = ex._pf_ranges.shape[0]
+        need = T * nc
+        if ex._pf_o_scratch is None or ex._pf_o_scratch.shape[0] < need:
+            ex._pf_o_scratch = torch.empty(need, self.q_heads, self.head_dim,
+                                           device=q.device, dtype=self.dtype)
+            ex._pf_lse_scratch = torch.empty(need, self.q_heads,
+                                             device=q.device, dtype=torch.float32)
+        o = ex._pf_o_scratch[:need]
+        lse = ex._pf_lse_scratch[:need]
+        ex._sm120_paged_prefill(
+            qf, kc, vc, o, block_tables=ex.kv_block_tables,
+            seqlens_kv=ex.kv_seqlens, cu_seqlens_q=ex._pf_cu_q, is_causal=True,
+            sm_scale=self.sm_scale, max_seqlen_q=T, kv_tile_ranges=ex._pf_ranges, lse=lse,
+        )
+        return o.unsqueeze(0) if nc == 1 else _pkv.merge_split_kv(o, lse, T, nc)
 
     def decode_attn(
         self, ex, layer_idx: int, q: torch.Tensor, k_new: torch.Tensor,

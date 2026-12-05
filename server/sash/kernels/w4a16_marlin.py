@@ -438,6 +438,143 @@ if _HAS_TRITON:
         )
 
     @triton.jit
+    def _fp8_quant_amax_1d_kernel(X_ptr, Amax_ptr, N, BLOCK: tl.constexpr):
+        pid = tl.program_id(0)
+        offs = pid * BLOCK + tl.arange(0, BLOCK)
+        x = tl.load(X_ptr + offs, mask=offs < N, other=0.0).to(tl.float32)
+        tl.atomic_max(Amax_ptr, tl.max(tl.abs(x)))
+
+    @triton.jit
+    def _fp8_quant_apply_pad16_kernel(
+        X_ptr, Out_ptr, Amax_ptr,
+        N_valid, N_total,
+        FP8MAX: tl.constexpr,
+        BLOCK: tl.constexpr,
+    ):
+        """Apply global FP8 scale to [0..N_valid) and zero-fill [N_valid..N_total) in 1 pass."""
+        pid = tl.program_id(0)
+        offs = pid * BLOCK + tl.arange(0, BLOCK)
+        amax = tl.maximum(tl.load(Amax_ptr), 1e-12)
+        scale = FP8MAX / amax
+        is_valid = offs < N_valid
+        x = tl.load(X_ptr + offs, mask=is_valid, other=0.0).to(tl.float32)
+        q = tl.clamp(x * scale, -FP8MAX, FP8MAX).to(tl.float8e4nv)
+        tl.store(Out_ptr + offs, q, mask=offs < N_total)
+
+    @triton.jit
+    def _gemma_rms_norm_amax_kernel(
+        X_ptr, W_ptr, O_ptr, Amax_ptr,
+        stride_x_row,
+        D: tl.constexpr,
+        BLOCK: tl.constexpr,
+        EPS: tl.constexpr,
+    ):
+        row = tl.program_id(0)
+        xp = X_ptr + row * stride_x_row
+        op = O_ptr + row * D
+        ss = tl.zeros([BLOCK], dtype=tl.float32)
+        for off in range(0, D, BLOCK):
+            cols = off + tl.arange(0, BLOCK)
+            x = tl.load(xp + cols, mask=cols < D, other=0.0).to(tl.float32)
+            ss += x * x
+        rms_inv = tl.rsqrt(tl.sum(ss) / D + EPS)
+        amax = 0.0
+        for off in range(0, D, BLOCK):
+            cols = off + tl.arange(0, BLOCK)
+            mask = cols < D
+            x = tl.load(xp + cols, mask=mask, other=0.0).to(tl.float32)
+            w = tl.load(W_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+            normed = (x * rms_inv).to(tl.bfloat16) * (1.0 + w).to(tl.bfloat16)
+            tl.store(op + cols, normed, mask=mask)
+            amax = tl.maximum(amax, tl.max(tl.where(mask, tl.abs(normed.to(tl.float32)), 0.0)))
+        tl.atomic_max(Amax_ptr, amax)
+
+    @triton.jit
+    def _fused_add_gemma_rms_norm_amax_kernel(
+        X_ptr, R_ptr, W_ptr, O_ptr, Amax_ptr,
+        stride_x_row, stride_r_row,
+        D: tl.constexpr,
+        BLOCK: tl.constexpr,
+        EPS: tl.constexpr,
+    ):
+        row = tl.program_id(0)
+        cols = tl.arange(0, BLOCK)
+        mask = cols < D
+        xp = X_ptr + row * stride_x_row + cols
+        x = tl.load(xp, mask=mask, other=0.0).to(tl.float32)
+        r = tl.load(R_ptr + row * stride_r_row + cols, mask=mask, other=0.0).to(tl.float32)
+        nx = (x + r).to(tl.bfloat16)
+        tl.store(xp, nx, mask=mask)
+        xf = nx.to(tl.float32)
+        rms_inv = tl.rsqrt(tl.sum(xf * xf) / D + EPS)
+        w = tl.load(W_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+        normed = (xf * rms_inv).to(tl.bfloat16) * (1.0 + w).to(tl.bfloat16)
+        tl.store(O_ptr + row * D + cols, normed, mask=mask)
+        tl.atomic_max(Amax_ptr, tl.max(tl.where(mask, tl.abs(normed.to(tl.float32)), 0.0)))
+
+    @triton.jit
+    def _fused_silu_mul_amax_kernel(
+        GATE_ptr, UP_ptr, OUT_ptr, Amax_ptr,
+        stride_g_row, stride_u_row,
+        D: tl.constexpr,
+        BLOCK: tl.constexpr,
+    ):
+        row = tl.program_id(0)
+        col_blk = tl.program_id(1)
+        cols = col_blk * BLOCK + tl.arange(0, BLOCK)
+        mask = cols < D
+        g = tl.load(GATE_ptr + row * stride_g_row + cols, mask=mask, other=0.0).to(tl.float32)
+        u = tl.load(UP_ptr + row * stride_u_row + cols, mask=mask, other=0.0).to(tl.float32)
+        res = ((g * (1.0 / (1.0 + tl.exp(-g)))) * u).to(tl.bfloat16)
+        tl.store(OUT_ptr + row * D + cols, res, mask=mask)
+        tl.atomic_max(Amax_ptr, tl.max(tl.where(mask, tl.abs(res.to(tl.float32)), 0.0)))
+
+    @triton.jit
+    def _fused_sigmoid_mul_amax_kernel(
+        X_ptr, GATE_ptr, OUT_ptr, Amax_ptr,
+        stride_x_row, stride_g_row,
+        D: tl.constexpr,
+        BLOCK: tl.constexpr,
+    ):
+        row = tl.program_id(0)
+        col_blk = tl.program_id(1)
+        cols = col_blk * BLOCK + tl.arange(0, BLOCK)
+        mask = cols < D
+        x = tl.load(X_ptr + row * stride_x_row + cols, mask=mask, other=0.0).to(tl.float32)
+        g = tl.load(GATE_ptr + row * stride_g_row + cols, mask=mask, other=0.0).to(tl.float32)
+        res = (x * (1.0 / (1.0 + tl.exp(-g)))).to(tl.bfloat16)
+        tl.store(OUT_ptr + row * D + cols, res, mask=mask)
+        tl.atomic_max(Amax_ptr, tl.max(tl.where(mask, tl.abs(res.to(tl.float32)), 0.0)))
+
+    @triton.jit
+    def _rms_norm_gated_bf16_amax_kernel(
+        OUT_ptr, Z_ptr, W_ptr, Y_ptr, Amax_ptr,
+        stride_o_tok, stride_o_head,
+        stride_z_tok, stride_z_head,
+        H: tl.constexpr,
+        D: tl.constexpr,
+        BLOCK: tl.constexpr,
+        EPS: tl.constexpr,
+    ):
+        tok = tl.program_id(0)
+        head = tl.program_id(1)
+        cols = tl.arange(0, BLOCK)
+        mask = cols < D
+        o = tl.load(
+            OUT_ptr + tok * stride_o_tok + head * stride_o_head + cols, mask=mask, other=0.0
+        ).to(tl.float32)
+        z = tl.load(
+            Z_ptr + tok * stride_z_tok + head * stride_z_head + cols, mask=mask, other=0.0
+        ).to(tl.float32)
+        w = tl.load(W_ptr + cols, mask=mask, other=0.0).to(tl.bfloat16)
+        rms_inv = tl.rsqrt(tl.sum(o * o) / D + EPS)
+        normed = (o * rms_inv).to(tl.bfloat16) * w
+        silu_z = (z / (1.0 + tl.exp(-z))).to(tl.bfloat16)
+        res = normed * silu_z
+        tl.store(Y_ptr + tok * (H * D) + head * D + cols, res, mask=mask)
+        tl.atomic_max(Amax_ptr, tl.max(tl.where(mask, tl.abs(res.to(tl.float32)), 0.0)))
+
+    @triton.jit
     def _fp8_quant_rowwise_pad16_kernel(
         X_ptr, Out_ptr, Scale_ptr,
         M, K,
@@ -580,21 +717,202 @@ def _fp8_quant_rowwise_pad16(x2d: torch.Tensor) -> tuple[torch.Tensor, torch.Ten
     return out_q, out_s
 
 
+def _apply_fp8_pad16_from_amax(bf16_2d: torch.Tensor, amax: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize contiguous [M, K] BF16 -> ([M_pad, K] e4m3fn, [1] fp32) in a single pass with zero F.pad."""
+    m, k = bf16_2d.shape
+    m_pad = ((m + 15) // 16) * 16
+    n_valid = m * k
+    n_total = m_pad * k
+    if _HAS_TRITON and bf16_2d.is_cuda:
+        flat = bf16_2d.reshape(-1)
+        out_fp8 = torch.empty((m_pad, k), dtype=torch.float8_e4m3fn, device=bf16_2d.device)
+        block = 1024
+        grid = (triton.cdiv(n_total, block),)
+        _fp8_quant_apply_pad16_kernel[grid](
+            flat,
+            out_fp8.reshape(-1),
+            amax,
+            n_valid,
+            n_total,
+            FP8MAX=_FP8MAX_CONST,
+            BLOCK=block,
+        )
+        return out_fp8, (amax.clamp(min=1e-12) / _FP8MAX_CONST)
+    amax_c = amax.clamp(min=1e-12)
+    q = (bf16_2d.float() * (_FP8MAX_CONST / amax_c)).clamp(-_FP8MAX_CONST, _FP8MAX_CONST)
+    if m_pad > m:
+        q = F.pad(q, (0, 0, 0, m_pad - m))
+    return q.to(torch.float8_e4m3fn).contiguous(), (amax_c / _FP8MAX_CONST).to(torch.float32).reshape(1)
+
+
 def _fp8_quant_tensor_pad16(x2d: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """Per-tensor FP8 quantize [M, K] BF16 -> ([M_pad, K] e4m3fn, [1] fp32) for fast _scaled_mm."""
-    m, k = x2d.shape
-    m_pad = ((m + 15) // 16) * 16
-    if m_pad > m:
-        x2d = F.pad(x2d, (0, 0, 0, m_pad - m))
-    elif x2d.stride(-1) != 1 or not x2d.is_contiguous():
+    if x2d.stride(-1) != 1 or not x2d.is_contiguous():
         x2d = x2d.contiguous()
+    m, k = x2d.shape
     if _HAS_TRITON and x2d.is_cuda:
-        from sash.kernels.kernels import fp8_quant_tensor
-        return fp8_quant_tensor(x2d)
-    amax = x2d.detach().float().abs().max().clamp(min=1e-12)
-    q = (x2d.float() * (_FP8MAX_CONST / amax)).clamp(-_FP8MAX_CONST, _FP8MAX_CONST).to(torch.float8_e4m3fn)
-    s = (amax / _FP8MAX_CONST).to(torch.float32).reshape(1)
-    return q.contiguous(), s.contiguous()
+        flat = x2d.reshape(-1)
+        n_valid = m * k
+        amax = torch.zeros(1, dtype=torch.float32, device=x2d.device)
+        _fp8_quant_amax_1d_kernel[(triton.cdiv(n_valid, 1024),)](flat, amax, n_valid, BLOCK=1024)
+        return _apply_fp8_pad16_from_amax(x2d, amax)
+    amax = x2d.detach().float().abs().max().clamp(min=1e-12).reshape(1)
+    return _apply_fp8_pad16_from_amax(x2d, amax)
+
+
+def gemma_rms_norm_fp8_tensor_pad16(
+    x: torch.Tensor,
+    w: torch.Tensor,
+    eps: float = 1e-6,
+    *,
+    return_bf16: bool = False,
+):
+    """Fused GemmaRMSNorm + per-tensor pad-16 FP8 quant -> (fp8_pad16, scale_a) or (bf16, fp8_pad16, scale_a)."""
+    orig_shape = x.shape
+    d = orig_shape[-1]
+    x2d = x.reshape(-1, d)
+    if x2d.stride(-1) != 1:
+        x2d = x2d.contiguous()
+    rows = x2d.shape[0]
+    if _HAS_TRITON and x.is_cuda:
+        bf16 = torch.empty((rows, d), dtype=x.dtype, device=x.device)
+        amax = torch.zeros(1, dtype=torch.float32, device=x.device)
+        block = min(4096, triton.next_power_of_2(d))
+        _gemma_rms_norm_amax_kernel[(rows,)](
+            x2d, w, bf16, amax,
+            x2d.stride(0),
+            D=d, BLOCK=block, EPS=eps,
+            num_warps=max(1, min(16, block // 64)),
+        )
+        fp8_out, sa = _apply_fp8_pad16_from_amax(bf16, amax)
+    else:
+        xf = x2d.float()
+        rms_inv = torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + eps)
+        bf16 = (xf * rms_inv).to(x.dtype) * (1.0 + w.float()).to(x.dtype)
+        bf16 = bf16.contiguous()
+        fp8_out, sa = _fp8_quant_tensor_pad16(bf16)
+    if return_bf16:
+        return bf16.reshape(orig_shape), fp8_out, sa
+    return fp8_out, sa
+
+
+def fused_add_gemma_rms_norm_fp8_tensor_pad16(
+    x: torch.Tensor,
+    r: torch.Tensor,
+    w: torch.Tensor,
+    eps: float = 1e-6,
+    *,
+    return_bf16: bool = False,
+):
+    """In-place x += r + GemmaRMSNorm + per-tensor pad-16 FP8 quant."""
+    orig_shape = x.shape
+    d = orig_shape[-1]
+    x2d = x.reshape(-1, d)
+    r2d = r.reshape(-1, d)
+    rows = x2d.shape[0]
+    if _HAS_TRITON and x.is_cuda and d <= 4096 and x2d.stride(-1) == 1 and r2d.stride(-1) == 1:
+        bf16 = torch.empty((rows, d), dtype=x.dtype, device=x.device)
+        amax = torch.zeros(1, dtype=torch.float32, device=x.device)
+        block = triton.next_power_of_2(d)
+        _fused_add_gemma_rms_norm_amax_kernel[(rows,)](
+            x2d, r2d, w, bf16, amax,
+            x2d.stride(0), r2d.stride(0),
+            D=d, BLOCK=block, EPS=eps,
+            num_warps=max(1, min(16, block // 64)),
+        )
+        fp8_out, sa = _apply_fp8_pad16_from_amax(bf16, amax)
+        if return_bf16:
+            return bf16.reshape(orig_shape), fp8_out, sa
+        return fp8_out, sa
+    x.add_(r)
+    return gemma_rms_norm_fp8_tensor_pad16(x, w, eps=eps, return_bf16=return_bf16)
+
+
+def fused_silu_mul_fp8_tensor_pad16(
+    gate: torch.Tensor,
+    up: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fused silu(gate) * up + per-tensor pad-16 FP8 quant (handles strided gate/up views)."""
+    d = gate.shape[-1]
+    gate2d = gate.reshape(-1, d)
+    up2d = up.reshape(-1, d)
+    if gate2d.stride(-1) != 1:
+        gate2d = gate2d.contiguous()
+    if up2d.stride(-1) != 1:
+        up2d = up2d.contiguous()
+    rows = gate2d.shape[0]
+    if _HAS_TRITON and gate.is_cuda:
+        bf16 = torch.empty((rows, d), dtype=gate.dtype, device=gate.device)
+        amax = torch.zeros(1, dtype=torch.float32, device=gate.device)
+        block = min(1024, triton.next_power_of_2(d))
+        _fused_silu_mul_amax_kernel[(rows, triton.cdiv(d, block))](
+            gate2d, up2d, bf16, amax,
+            gate2d.stride(0), up2d.stride(0),
+            D=d, BLOCK=block,
+            num_warps=max(1, min(8, block // 64)),
+        )
+        return _apply_fp8_pad16_from_amax(bf16, amax)
+    bf16 = (F.silu(gate2d.float()) * up2d.float()).to(gate.dtype).contiguous()
+    return _fp8_quant_tensor_pad16(bf16)
+
+
+def fused_sigmoid_mul_fp8_tensor_pad16(
+    x: torch.Tensor,
+    gate: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fused x * sigmoid(gate) + per-tensor pad-16 FP8 quant."""
+    d = x.shape[-1]
+    x2d = x.reshape(-1, d)
+    g2d = gate.reshape(-1, d)
+    if x2d.stride(-1) != 1:
+        x2d = x2d.contiguous()
+    if g2d.stride(-1) != 1:
+        g2d = g2d.contiguous()
+    rows = x2d.shape[0]
+    if _HAS_TRITON and x.is_cuda:
+        bf16 = torch.empty((rows, d), dtype=x.dtype, device=x.device)
+        amax = torch.zeros(1, dtype=torch.float32, device=x.device)
+        block = min(1024, triton.next_power_of_2(d))
+        _fused_sigmoid_mul_amax_kernel[(rows, triton.cdiv(d, block))](
+            x2d, g2d, bf16, amax,
+            x2d.stride(0), g2d.stride(0),
+            D=d, BLOCK=block,
+            num_warps=max(1, min(8, block // 64)),
+        )
+        return _apply_fp8_pad16_from_amax(bf16, amax)
+    bf16 = (x2d.float() * torch.sigmoid(g2d.float())).to(x.dtype).contiguous()
+    return _fp8_quant_tensor_pad16(bf16)
+
+
+def fused_rms_norm_gated_fp8_tensor_pad16(
+    out: torch.Tensor,
+    z: torch.Tensor,
+    w: torch.Tensor,
+    eps: float = 1e-6,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fused per-head RMSNorm(out) * w * silu(z) + per-tensor pad-16 FP8 quant."""
+    if _HAS_TRITON and out.is_cuda:
+        if out.stride(-1) != 1:
+            out = out.contiguous()
+        if z.stride(-1) != 1:
+            z = z.contiguous()
+        o3 = out.unsqueeze(1) if out.ndim == 2 else out.reshape(-1, out.shape[-2], out.shape[-1])
+        z3 = z.unsqueeze(1) if z.ndim == 2 else z.reshape(-1, z.shape[-2], z.shape[-1])
+        tokens, heads, dim = o3.shape
+        bf16 = torch.empty((tokens, heads * dim), dtype=out.dtype, device=out.device)
+        amax = torch.zeros(1, dtype=torch.float32, device=out.device)
+        block = triton.next_power_of_2(dim)
+        _rms_norm_gated_bf16_amax_kernel[(tokens, heads)](
+            o3, z3, w, bf16, amax,
+            o3.stride(0), o3.stride(1),
+            z3.stride(0), z3.stride(1),
+            H=heads, D=dim, BLOCK=block, EPS=eps,
+            num_warps=4 if block <= 256 else 8,
+        )
+        return _apply_fp8_pad16_from_amax(bf16, amax)
+    bf16 = fused_rms_norm_gated_bf16(out, z, w, eps=eps)
+    dim_flat = out.shape[-1] if out.ndim == 2 else (out.shape[-2] * out.shape[-1])
+    return _fp8_quant_tensor_pad16(bf16.reshape(-1, dim_flat))
 
 
 def fp8_quant_w_tensor_1d(w_bf16: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -762,21 +1080,33 @@ class W4A16MarlinLinear:
         self.w_packed = None
         self.w_scale = None
 
+    def forward_fp8_tensor(
+        self,
+        x_fp8: torch.Tensor,
+        scale_a: torch.Tensor,
+        orig_m: int,
+        orig_shape: tuple[int, ...],
+    ) -> torch.Tensor:
+        """Execute cached FP8 weight _scaled_mm from pre-quantized pad-16 activation."""
+        if self._prefill_fp8_w is None:
+            raise RuntimeError("forward_fp8_tensor called without cached _prefill_fp8_w")
+        out = torch._scaled_mm(
+            x_fp8,
+            self._prefill_fp8_w.t(),
+            scale_a=scale_a,
+            scale_b=self._prefill_fp8_s,
+            out_dtype=torch.bfloat16,
+            use_fast_accum=True,
+        )[:orig_m]
+        return out.reshape(*orig_shape[:-1], self.out_features)
+
     def __call__(self, x: torch.Tensor) -> torch.Tensor:
         if self.backend == "marlin":
             orig = x.shape
             x2d = x.reshape(-1, self.in_features).contiguous()
             if self._prefill_fp8_w is not None and x2d.shape[0] >= 64:
                 x_fp8, sa = _fp8_quant_tensor_pad16(x2d)
-                out = torch._scaled_mm(
-                    x_fp8,
-                    self._prefill_fp8_w.t(),
-                    scale_a=sa,
-                    scale_b=self._prefill_fp8_s,
-                    out_dtype=torch.bfloat16,
-                    use_fast_accum=True,
-                )[: x2d.shape[0]]
-                return out.reshape(*orig[:-1], self.out_features)
+                return self.forward_fp8_tensor(x_fp8, sa, x2d.shape[0], orig)
             if self._marlin_kind == "sgl_kernel":
                 out = self._marlin_ops.gptq_marlin_gemm(
                     a=x2d,

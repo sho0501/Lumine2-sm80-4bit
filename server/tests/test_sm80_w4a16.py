@@ -28,7 +28,12 @@ from sash.kernels.w4a16_marlin import (
     detect_weight_quant,
     embed_lookup,
     fp8_quant_w_tensor_1d,
+    fused_add_gemma_rms_norm_fp8_tensor_pad16,
     fused_rms_norm_gated_bf16,
+    fused_rms_norm_gated_fp8_tensor_pad16,
+    fused_sigmoid_mul_fp8_tensor_pad16,
+    fused_silu_mul_fp8_tensor_pad16,
+    gemma_rms_norm_fp8_tensor_pad16,
     marlin_permute_scales,
     resolve_embed_tokens_cpu,
     resolve_vit_weight_dtype,
@@ -388,6 +393,46 @@ class W4A16LinearTests(unittest.TestCase):
         wq, ws = fp8_quant_w_tensor_1d(torch.randn((64, 32), dtype=torch.bfloat16))
         self.assertEqual(tuple(wq.shape), (64, 32))
         self.assertEqual(tuple(ws.shape), (1,))
+
+        # Fused pad-16 FP8 prefill helpers parity vs unfused FP8 reference on CPU (and CUDA when present)
+        def _assert_fp8_close(got_q, got_s, ref_q, ref_s, m_rows):
+            self.assertEqual(got_q.shape[0] % 16, 0)
+            self.assertEqual(tuple(got_s.shape), (1,))
+            g = got_q[:m_rows].float() * got_s.float()
+            r = ref_q[:m_rows].float() * ref_s.float()
+            cos = F.cosine_similarity(g.flatten(), r.flatten(), dim=0).item()
+            self.assertGreater(cos, 0.999)
+            self.assertLess((g - r).abs().max().item(), 1e-4)
+
+        xr = torch.randn((1, 19, 32), dtype=torch.bfloat16)
+        rr = torch.randn((1, 19, 32), dtype=torch.bfloat16)
+        nw32 = torch.randn((32,), dtype=torch.bfloat16)
+        fq, fs = gemma_rms_norm_fp8_tensor_pad16(xr, nw32)
+        xf = xr.float()
+        rm_ref = ((xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + 1e-6)).to(torch.bfloat16) * (1.0 + nw32.float()).to(torch.bfloat16)).reshape(19, 32)
+        rq, rs = _fp8_quant_tensor_pad16(rm_ref)
+        _assert_fp8_close(fq, fs, rq, rs, 19)
+
+        xr_a = xr.clone()
+        fq, fs = fused_add_gemma_rms_norm_fp8_tensor_pad16(xr_a, rr, nw32)
+        sum_ref = (xr + rr).float()
+        add_rm_ref = ((sum_ref * torch.rsqrt(sum_ref.pow(2).mean(-1, keepdim=True) + 1e-6)).to(torch.bfloat16) * (1.0 + nw32.float()).to(torch.bfloat16)).reshape(19, 32)
+        rq, rs = _fp8_quant_tensor_pad16(add_rm_ref)
+        _assert_fp8_close(fq, fs, rq, rs, 19)
+
+        gu = torch.randn((1, 19, 64), dtype=torch.bfloat16)
+        g_v, u_v = gu.chunk(2, dim=-1)
+        fq, fs = fused_silu_mul_fp8_tensor_pad16(g_v, u_v)
+        rq, rs = _fp8_quant_tensor_pad16((F.silu(g_v.float()) * u_v.float()).to(torch.bfloat16).reshape(19, 32))
+        _assert_fp8_close(fq, fs, rq, rs, 19)
+
+        fq, fs = fused_sigmoid_mul_fp8_tensor_pad16(xr.reshape(19, 32), rr.reshape(19, 32))
+        rq, rs = _fp8_quant_tensor_pad16((xr.reshape(19, 32).float() * torch.sigmoid(rr.reshape(19, 32).float())).to(torch.bfloat16))
+        _assert_fp8_close(fq, fs, rq, rs, 19)
+
+        fq, fs = fused_rms_norm_gated_fp8_tensor_pad16(o, z, nw)
+        rq, rs = _fp8_quant_tensor_pad16(ref.reshape(5, 64))
+        _assert_fp8_close(fq, fs, rq, rs, 5)
 
 
 if __name__ == "__main__":

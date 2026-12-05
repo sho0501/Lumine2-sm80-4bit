@@ -106,6 +106,93 @@ def paged_scatter_tokens(pool, offset, data, page=PAGE_SIZE):
         flat.index_copy_(0, fi, src)
 
 
+@triton.jit
+def _paged_append_kv_bf16_to_fp8_kernel(
+    K_ptr, V_ptr, KP_ptr, VP_ptr,
+    kv_start,
+    sk_t, sk_h, sv_t, sv_h,
+    skp_pg, skp_h, skp_t,
+    svp_pg, svp_h, svp_t,
+    PAGE: tl.constexpr,
+    D: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+):
+    """Cast [T, KVH, D] BF16 K/V (strided along T) to FP8 and scatter into HND paged pools."""
+    t = tl.program_id(0)
+    h = tl.program_id(1)
+    tok = kv_start + t
+    pg = tok // PAGE
+    off = tok % PAGE
+    ds = tl.arange(0, BLOCK_D)
+    mask = ds < D
+    k_val = tl.load(K_ptr + t * sk_t + h * sk_h + ds, mask=mask, other=0.0).to(tl.float8e4nv)
+    v_val = tl.load(V_ptr + t * sv_t + h * sv_h + ds, mask=mask, other=0.0).to(tl.float8e4nv)
+    tl.store(KP_ptr + pg * skp_pg + h * skp_h + off * skp_t + ds, k_val, mask=mask)
+    tl.store(VP_ptr + pg * svp_pg + h * svp_h + off * svp_t + ds, v_val, mask=mask)
+
+
+def paged_append_kv_bf16_to_fp8(kpool, vpool, kv_start: int, k_bf16: torch.Tensor, v_bf16: torch.Tensor, page: int = PAGE_SIZE):
+    """Append [1, T, KVH, D] BF16 K/V into HND FP8 pools in one fused Triton pass."""
+    k = k_bf16[0] if k_bf16.ndim == 4 else k_bf16
+    v = v_bf16[0] if v_bf16.ndim == 4 else v_bf16
+    if k.stride(-1) != 1:
+        k = k.contiguous()
+    if v.stride(-1) != 1:
+        v = v.contiguous()
+    T, KVH, D = k.shape
+    block_d = triton.next_power_of_2(D)
+    _paged_append_kv_bf16_to_fp8_kernel[(T, KVH)](
+        k, v, kpool, vpool,
+        int(kv_start),
+        k.stride(0), k.stride(1), v.stride(0), v.stride(1),
+        kpool.stride(0), kpool.stride(1), kpool.stride(2),
+        vpool.stride(0), vpool.stride(1), vpool.stride(2),
+        PAGE=page, D=D, BLOCK_D=block_d, num_warps=4,
+    )
+
+
+@triton.jit
+def _paged_gather_kv_fp8_to_bf16_kernel(
+    KP_ptr, VP_ptr, KOUT_ptr, VOUT_ptr,
+    offset,
+    skp_pg, skp_h, skp_t,
+    svp_pg, svp_h, svp_t,
+    sko_t, sko_h, svo_t, svo_h,
+    PAGE: tl.constexpr,
+    D: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+):
+    """Gather n tokens from HND FP8 pools directly to contiguous BF16 [1, n, KVH, D]."""
+    t = tl.program_id(0)
+    h = tl.program_id(1)
+    tok = offset + t
+    pg = tok // PAGE
+    off = tok % PAGE
+    ds = tl.arange(0, BLOCK_D)
+    mask = ds < D
+    k_val = tl.load(KP_ptr + pg * skp_pg + h * skp_h + off * skp_t + ds, mask=mask, other=0.0).to(tl.bfloat16)
+    v_val = tl.load(VP_ptr + pg * svp_pg + h * svp_h + off * svp_t + ds, mask=mask, other=0.0).to(tl.bfloat16)
+    tl.store(KOUT_ptr + t * sko_t + h * sko_h + ds, k_val, mask=mask)
+    tl.store(VOUT_ptr + t * svo_t + h * svo_h + ds, v_val, mask=mask)
+
+
+def paged_gather_kv_fp8_to_bf16(kpool, vpool, offset: int, n: int, page: int = PAGE_SIZE):
+    """Gather tokens [offset, offset+n) from HND FP8 pools directly into (k_bf16, v_bf16) [1, n, KVH, D]."""
+    _, KVH, PAGE, D = kpool.shape
+    k_out = torch.empty((1, n, KVH, D), dtype=torch.bfloat16, device=kpool.device)
+    v_out = torch.empty((1, n, KVH, D), dtype=torch.bfloat16, device=vpool.device)
+    block_d = triton.next_power_of_2(D)
+    _paged_gather_kv_fp8_to_bf16_kernel[(n, KVH)](
+        kpool, vpool, k_out[0], v_out[0],
+        int(offset),
+        kpool.stride(0), kpool.stride(1), kpool.stride(2),
+        vpool.stride(0), vpool.stride(1), vpool.stride(2),
+        k_out[0].stride(0), k_out[0].stride(1), v_out[0].stride(0), v_out[0].stride(1),
+        PAGE=PAGE, D=D, BLOCK_D=block_d, num_warps=4,
+    )
+    return k_out, v_out
+
+
 # ---------------------------------------------------------------------------
 # Decode attention (paged read)
 # ---------------------------------------------------------------------------

@@ -316,15 +316,40 @@ def main():
                 qd_p = torch.randn(1, 4, 16, 256, device='cuda', dtype=torch.bfloat16)
                 assert torch.isfinite(pkv.fused_decode_attn_fp8_paged(
                     qd_p, kp, vp, torch.tensor([12], dtype=torch.int32, device='cuda'), 4, 256 ** -0.5)).all()
+                # Verify fused BF16->FP8 paged append & FP8->BF16 paged gather (including non-contiguous V view)
+                kp_fused = pkv.alloc_paged_pool(512, 4, 256, torch.float8_e4m3fn, 'cuda')
+                vp_fused = pkv.alloc_paged_pool(512, 4, 256, torch.float8_e4m3fn, 'cuda')
+                kp_ref = pkv.alloc_paged_pool(512, 4, 256, torch.float8_e4m3fn, 'cuda')
+                vp_ref = pkv.alloc_paged_pool(512, 4, 256, torch.float8_e4m3fn, 'cuda')
+                qkv_raw = torch.randn(1, 275, 4 * 256 * 3, device='cuda', dtype=torch.bfloat16)
+                k_src = qkv_raw[..., :4 * 256].view(1, 275, 4, 256).contiguous()
+                v_src = qkv_raw[..., 8 * 256:].view(1, 275, 4, 256)  # strided non-contiguous view
+                pkv.paged_append(kp_ref, torch.tensor(17, device='cuda', dtype=torch.int32), k_src[0].to(torch.float8_e4m3fn))
+                pkv.paged_append(vp_ref, torch.tensor(17, device='cuda', dtype=torch.int32), v_src[0].to(torch.float8_e4m3fn))
+                pkv.paged_append_kv_bf16_to_fp8(kp_fused, vp_fused, 17, k_src, v_src)
+                kg_ref = pkv.paged_gather_tokens(kp_ref, 0, 292).to(torch.bfloat16)
+                vg_ref = pkv.paged_gather_tokens(vp_ref, 0, 292).to(torch.bfloat16)
+                kg_fused, vg_fused = pkv.paged_gather_kv_fp8_to_bf16(kp_fused, vp_fused, 0, 292)
+                assert torch.equal(kg_fused, kg_ref) and torch.equal(vg_fused, vg_ref), (
+                    'Fused paged KV append/gather mismatch vs reference'
+                )
+                result['paged_kv_fusion_smoke'] = 'passed (bit-exact)'
             else:
                 result['paged_fp8_kv_smoke'] = f'skipped (SM{capability[0]}{capability[1]} has no hardware FP8; using bf16 KV)'
                 result['sm120_fmha_smoke'] = result['sm120_fmha']
 
             # W4A16 linear smoke check & Marlin vs dequant+cuBLAS vs Triton benchmark (4096x4096)
+            from sash.kernels.kernels import fused_add_gemma_rms_norm, fused_sigmoid_mul_bf16, fused_silu_mul_bf16
             from sash.kernels.w4a16_marlin import (
                 W4A16MarlinLinear,
                 _dequant_cublas_w4a16,
+                _fp8_quant_tensor_pad16,
                 _triton_w4a16_gemm,
+                fused_add_gemma_rms_norm_fp8_tensor_pad16,
+                fused_rms_norm_gated_bf16,
+                fused_rms_norm_gated_fp8_tensor_pad16,
+                fused_sigmoid_mul_fp8_tensor_pad16,
+                fused_silu_mul_fp8_tensor_pad16,
                 get_marlin_probe_info,
             )
             result['marlin_probe'] = get_marlin_probe_info()
@@ -362,6 +387,42 @@ def main():
                             y_fp8.float().flatten(), y_triton_ref.float().flatten(), dim=0
                         ).item()
                         assert cos_fp8 > 0.99, f'FP8 prefill vs Triton parity M={m_smoke} cosine too low: {cos_fp8}'
+                        # Fused prefill epilogue parity checks (M=893, non-16-aligned)
+                        def _chk_fp8_parity(name, got_q, got_s, ref_q, ref_s):
+                            g = (got_q[:893].float() * got_s.float()).flatten()
+                            r = (ref_q[:893].float() * ref_s.float()).flatten()
+                            c = torch.nn.functional.cosine_similarity(g, r, dim=0).item()
+                            md = (g - r).abs().max().item()
+                            assert c > 0.999, f'{name} cosine too low: {c}'
+                            assert md < 0.05 or md <= 0.1 * r.abs().max().item(), f'{name} max_diff too large: {md}'
+
+                        res_x = torch.randn((1, 893, 4096), dtype=torch.bfloat16, device='cuda')
+                        nw = torch.randn((4096,), dtype=torch.bfloat16, device='cuda')
+                        x_fused_in = x_test.clone()
+                        fq, fs = fused_add_gemma_rms_norm_fp8_tensor_pad16(x_fused_in, res_x, nw)
+                        x_ref_in = x_test.clone()
+                        rq, rs = _fp8_quant_tensor_pad16(fused_add_gemma_rms_norm(x_ref_in, res_x, nw).reshape(893, 4096))
+                        _chk_fp8_parity('fused_add_gemma_rms_norm_fp8_pad16', fq, fs, rq, rs)
+
+                        gu = torch.randn((1, 893, 2 * 2048), dtype=torch.bfloat16, device='cuda')
+                        g_v, u_v = gu.chunk(2, dim=-1)
+                        fq, fs = fused_silu_mul_fp8_tensor_pad16(g_v, u_v)
+                        rq, rs = _fp8_quant_tensor_pad16(fused_silu_mul_bf16(g_v, u_v).reshape(893, 2048))
+                        _chk_fp8_parity('fused_silu_mul_fp8_pad16', fq, fs, rq, rs)
+
+                        gx = torch.randn((893, 2048), dtype=torch.bfloat16, device='cuda')
+                        gg = torch.randn((893, 2048), dtype=torch.bfloat16, device='cuda')
+                        fq, fs = fused_sigmoid_mul_fp8_tensor_pad16(gx, gg)
+                        rq, rs = _fp8_quant_tensor_pad16(fused_sigmoid_mul_bf16(gx, gg))
+                        _chk_fp8_parity('fused_sigmoid_mul_fp8_pad16', fq, fs, rq, rs)
+
+                        go = torch.randn((893, 16, 128), dtype=torch.bfloat16, device='cuda')
+                        gz = torch.randn((893, 16, 128), dtype=torch.bfloat16, device='cuda')
+                        gnw = torch.randn((128,), dtype=torch.bfloat16, device='cuda')
+                        fq, fs = fused_rms_norm_gated_fp8_tensor_pad16(go, gz, gnw)
+                        rq, rs = _fp8_quant_tensor_pad16(fused_rms_norm_gated_bf16(go, gz, gnw).reshape(893, 2048))
+                        _chk_fp8_parity('fused_rms_norm_gated_fp8_pad16', fq, fs, rq, rs)
+                        result['prefill_fp8_fusion_smoke'] = 'passed (cosine > 0.999)'
 
             def _bench_fn(fn, m_val):
                 xb = torch.randn((1, m_val, 4096), dtype=torch.bfloat16, device='cuda')
