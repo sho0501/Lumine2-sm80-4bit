@@ -944,6 +944,24 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     if post_env_info.get("torch_mm") == "2.8":
+        import ctypes.util
+        has_numa = (
+            ctypes.util.find_library("numa") is not None
+            or Path("/usr/lib/x86_64-linux-gnu/libnuma.so.1").is_file()
+        )
+        if not has_numa and sys.platform.startswith("linux"):
+            if shutil.which("apt-get") and getattr(os, "geteuid", lambda: -1)() == 0:
+                _log("[marlin] Installing libnuma1 via apt-get (required by sgl-kernel) ...")
+                try:
+                    subprocess.run(["apt-get", "update", "-qq"], check=True)
+                    subprocess.run(
+                        ["apt-get", "install", "-y", "-qq", "--no-install-recommends", "libnuma1"],
+                        check=True,
+                    )
+                except Exception as exc:
+                    _log(f"[marlin] Warning: failed to install libnuma1 ({exc}); install manually with `apt-get install -y libnuma1`.")
+            else:
+                _log("[marlin] Warning: libnuma.so.1 not found; if sgl_kernel fails to import, install `libnuma1` (apt-get install -y libnuma1).")
         _log("[marlin] Installing prebuilt sgl-kernel==0.3.18.post1 (--no-deps) for native CUDA Marlin W4A16 ...")
         try:
             uv_pip_install(["--no-deps", "sgl-kernel==0.3.18.post1"], python_bin=python_bin)
