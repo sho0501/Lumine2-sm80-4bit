@@ -20,6 +20,7 @@
 | 環境・構成 | OS / ビルド要件 | Warm Avg 遅延 | Decode / 内訳・精度 | Peak VRAM |
 |---|---|---:|---|---:|
 | **RTX 4070 12 GB** *（Streaming FP8 Prefill + Marlin DLL）* | **Native Windows**（ビルド不要） | **348.6 ms** *（最速 `328.9 ms`）* | `decode = 49.0 ms`, `MAX_LEN=16384` | **11.0 GB** *（`EMBED_TOKENS_CPU=1` 時 `9.0 GB`）* |
+| **RTX 4070 12 GB + Prune 0.50 + STC-Cacher 0.60** *（最速設定・ランチャー既定）* | **Native Windows**（ビルド不要） | **197.6 ms** *（最速 `190.1 ms`）* 静止・低モーション時／**約260〜275 ms** 通常・高モーション時 | 静止時は STC 静止スキップ発動、動作時の実測範囲 `261.9〜287.9 ms` | **11.0 GB** *（`EMBED_TOKENS_CPU=1` 時 `9.0 GB`）* |
 | **Modal L4 24 GB** *（Resident FP8 Prefill + Marlin）* | Linux | **366.7 ms** *（P50 `368.3 ms`）* | `decode = 81.8 ms`, MTP 採択率 `97%`, Action Grammar `100%` | **16.4 GB** |
 | **公式 RTX 5090 D v2** *（上流 FP8）* | Linux | **136 ms** | 公式ベースライン | **14.1 GB** |
 
@@ -93,6 +94,8 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 
 RTX 4070（~349 ms）や L4（~367 ms）では、既定の 1 バッチ再生時間（200 ms）より推論が少し長いため、そのままではバッチ境界ごとに一瞬停止します。クライアント側で処理レートを **約 1/2 速（`--time-scale 1.8`〜`2.0`）** に合わせるだけで、次の推論応答が再生完了前に届くようになり、継ぎ目の停止を抑えて滑らかに操作できます。
 
+**RTX 4070 ローカルで最速設定 ON の場合**（Prune 0.50＋STC-Cacher 0.60：静止・低モーション時 197.6 ms、通常動作時 約260〜275 ms）は推論が速くなるため、**`--time-scale 1.2`〜`1.4`** 付近が推奨です。圧縮 OFF（`VISION_PRUNE_KEEP_RATIO=1.0`、`STC_CACHER_ENABLE=0`）や Modal L4 のサーバーでは従来通り `1.8`〜`2.0` を使ってください。
+
 **推奨起動コマンド例（ウィンドウモードのゲーム＋RTX 4070 / L4 サーバー）：**
 
 ```powershell
@@ -147,6 +150,40 @@ $env:MODEL_API_URL="http://127.0.0.1:8000/v1/chat/completions"
 | `MAX_LEN` | `131072` | KV キャッシュ容量（`start_windows.bat` では 12 GB 向けに `16384` を既定設定） |
 
 > **BF16 KV キャッシュ（上流補足）:** 技術報告書の完全なゲームプレイ性能を再現したい場合は `KV_CACHE_DTYPE=bf16`（例: `KV_CACHE_DTYPE=bf16 bash start.sh --idle-reset-secs 3600`）を設定してください。FP8 KV キャッシュと比べて若干精度が向上しますが、VRAM 消費と推論時間が増加するため大容量 GPU が推奨されます。
+
+---
+
+## 視覚トークン圧縮＋STC-Cacher（最速設定・ランチャーではデフォルト ON）
+
+エンジン本体ではデフォルト OFF の、環境変数で切り替えられる2つの最適化です（起動スクリプトが有効化します）。
+
+- **GeoPrune＋STC-Pruner＋DriveSink 風補償**（`VISION_PRUNE_*`）: ViT の後段で、空間残差エネルギー（GeoPrune、主成分は3ステップべき乗法で除去）と前フレームとの時間変化（STC-Pruner）をブレンドして視覚トークンをスコアリングし、上位 `VISION_PRUNE_KEEP_RATIO` の割合だけを元の順序・元の3D M-RoPE 座標のまま保持します。落としたトークンは、その平均特徴 × `VISION_PRUNE_SINK_ALPHA` を `<|vision_start|>` 埋め込みへ加算して補償します。
+- **STC-Cacher**（`STC_CACHER_*`）: ViT 内部で先頭 `STC_CACHER_SPLIT_LAYER` 層だけ全パッチを実行し、変化の大きい上位 `STC_CACHER_ACTIVE_RATIO` のパッチだけ残りの層を通し、他は前フレームの特徴を再利用します。静止フレームでは残りの層を丸ごとスキップし、`STC_CACHER_REFRESH_EVERY` ステップごとにフル計算します。
+
+Modal L4 実測（FP8 KV、実ゲームフレーム、高モーション区間：サイバーパンク2077 @1800秒＋原神 @60秒、計40ステップ、prune 0.50 / sink 0.15 / STC active 0.60）:
+
+| 指標 | ベースライン | Prune＋STC-Cacher |
+|---|---:|---:|
+| Prefill 合計（ViT＋LLM） | 406.9 ms | **302.9 ms（−25.6%）** |
+| ViT | 72.4 ms | **47.7 ms（−34%）** |
+| LLM prefill | 334.4 ms | 255.2 ms |
+| KL（対ベースライン） | — | 0.0526 |
+| Key F1 / Exact | — | 1.000 / 1.000 |
+| 行動文法 | 40/40 | 40/40 |
+
+低モーション区間では ViT がさらに短縮します（73.4 → 42.4 ms、完全静止フレームでは約10 ms）。精度100%に戻すには `VISION_PRUNE_KEEP_RATIO=1.0` と `STC_CACHER_ENABLE=0` を設定してください。
+
+**RTX 4070 12 GB・ネイティブ Windows 実機**（ビルド不要、Streaming FP8、`MAX_LEN=16384`、`KV_CACHE_DTYPE=fp8`）でも計測済みです。圧縮なしの 720p フルは warm 平均 348.6 ms・VRAM 11.0 GB、最速設定（Prune 0.50＋STC-Cacher 0.60）では STC 静止スキップが発動する静止・低モーション時に **197.6 ms**（最速 190.1 ms、200 ms 切り達成）、通常・高モーション時に **約260〜275 ms**（実測 261.9〜287.9 ms）で、VRAM は同じ **11.0 GB**（11272 MiB / 12282 MiB、`EMBED_TOKENS_CPU=1` で約9.0 GB）でした。
+
+**Windows:** `server\start_windows.bat` が未設定の環境変数に最速設定を自動適用します。
+**Linux / WSL2:** インストーラ状態に依存しない uv ランチャーを使ってください。
+
+```bash
+cd server
+bash start_linux.sh                      # 最速設定がデフォルト ON
+DRY_RUN=1 bash start_linux.sh            # 解決済み設定の表示のみ
+VISION_PRUNE_KEEP_RATIO=1.0 STC_CACHER_ENABLE=0 bash start_linux.sh  # 精度100%
+```
 
 ---
 

@@ -1294,6 +1294,7 @@ def _prefill_and_decode(
     timing = dict(
         preprocess_ms  = round(preprocess_ms, 1),
         vit_ms         = round(vit_ms,        1),
+        prune_ms       = round(float((getattr(_executor, "_last_prune_info", None) or {}).get("prune_ms", 0.0)), 3),
         llm_prefill_ms = round(llm_prefill_ms, 1),
         prefill_ms     = round(prefill_ms,    1),
         decode_ms      = round(decode_ms,     1),
@@ -2468,6 +2469,7 @@ async def chat_completions(request: Request):
             "image_predecode_ms": round(image_predecode_ms, 1),
             "preprocess_ms": extras.get("preprocess_ms", 0.0),
             "vit_ms": extras.get("vit_ms", 0.0),
+            "prune_ms": extras.get("prune_ms", 0.0),
             "llm_prefill_ms": extras.get("llm_prefill_ms", extras.get("prefill_ms", 0.0)),
             "prefill_ms": extras.get("prefill_ms", 0.0),
             "decode_ms": extras.get("decode_ms", 0.0),

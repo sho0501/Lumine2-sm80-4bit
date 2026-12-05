@@ -57,6 +57,22 @@ if not defined KV_CACHE_DTYPE set "KV_CACHE_DTYPE=fp8"
 if not defined MAX_LEN set "MAX_LEN=16384"
 if not defined MODEL_PATH set "MODEL_PATH=sho0501/Lumine2-EN-W4A16"
 
+rem Fastest settings (vision-token pruning + STC-Cacher), applied only
+rem when the variable is not already set in the environment:
+rem   VISION_PRUNE_KEEP_RATIO=0.50  GeoPrune+STC-Pruner keep half the
+rem                                 vision tokens (sink alpha 0.15).
+rem   STC_CACHER_ENABLE=1           Reuse unchanged ViT patches across
+rem                                 frames (active ratio 0.60).
+rem To restore 100%% accuracy, set before launching:
+rem   set VISION_PRUNE_KEEP_RATIO=1.0
+rem   set STC_CACHER_ENABLE=0
+rem To save VRAM when co-running a game, set EMBED_TOKENS_CPU=1
+rem (see the note above; peak VRAM drops from ~11 GB to ~9 GB).
+if not defined VISION_PRUNE_KEEP_RATIO set "VISION_PRUNE_KEEP_RATIO=0.50"
+if not defined VISION_PRUNE_SINK_ALPHA set "VISION_PRUNE_SINK_ALPHA=0.15"
+if not defined STC_CACHER_ENABLE set "STC_CACHER_ENABLE=1"
+if not defined STC_CACHER_ACTIVE_RATIO set "STC_CACHER_ACTIVE_RATIO=0.60"
+
 echo [Lumine2] Starting server (MODEL=%MODEL_PATH%, KV_CACHE_DTYPE=%KV_CACHE_DTYPE%, MAX_LEN=%MAX_LEN%)...
 ".venv\Scripts\python.exe" -m sash.server --model "%MODEL_PATH%" --host 127.0.0.1 --port 8000 %*
 endlocal

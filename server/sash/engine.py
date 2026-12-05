@@ -46,6 +46,8 @@ from sash.kernels.kernels import (gemma_rms_norm, fused_add_gemma_rms_norm,
                              fused_bias_gelu_fp8q, fused_add_bias_)
 
 from sash.cpu_layout import insert_vision, install as _install_cpu_layout
+from sash.kernels.vision_prune import VisionTokenPruner, apply_vision_prune
+from sash.kernels.stc_cacher import get_stc_cacher
 from sash.kernels.decode_gemm_bk import (
     fp8a_decode_gemm,
     fp8a_decode_gemm_part,
@@ -1351,6 +1353,28 @@ def _populate_mtp_prefill_chunk(ex, e_tail, x_tail, rc_tail, rs_tail, max_tokens
         ex._mtp_seq_cpu += M
     return M
 
+def _maybe_prune_prefill(ex, x, input_ids, pos_ids):
+    """Apply vision-token pruning to a prefill sequence (no-op when disabled).
+
+    Returns (x, input_ids, pos_ids, T) where T is the compacted length, so
+    kv_seq / req.pos / mtp_seq bookkeeping below advances by the pruned
+    token count while pos_ids keeps the original 3D M-RoPE coordinates
+    (and _next_rope still points past the original image extent).
+    """
+    pruner = getattr(ex, "vision_pruner", None)
+    if pruner is None or not pruner.enabled:
+        return x, input_ids, pos_ids, input_ids.shape[1]
+    x, input_ids, pos_ids, _info = apply_vision_prune(
+        x, input_ids, pos_ids, pruner,
+        vision_start_id=st.VISION_START_ID, image_pad_id=st.IMAGE_PAD_ID)
+    if _info.get("segments"):
+        # Only image-bearing prefills update the reported prune_ms; the
+        # text-only close/append prefills of the same turn must not
+        # overwrite it with a ~0 segment-less measurement.
+        ex._last_prune_info = _info
+    return x, input_ids, pos_ids, x.shape[1]
+
+
 def _prefill(input_ids, ex, req, pixel_values=None, grid_thw=None):
     if config.get_bool("PREFILL_PROFILE") and torch.cuda.is_available():
         if not hasattr(ex, "_prefill_prof_pool"):
@@ -1376,12 +1400,16 @@ def _prefill(input_ids, ex, req, pixel_values=None, grid_thw=None):
         insert_vision(x, input_ids, vis, st.IMAGE_PAD_ID)
         pos_ids = compute_prefill_position_ids(input_ids, grid_thw, req.rope_pos)
         use_mrope = True
+        # Both TP2 ranks hold identical vis after the broadcast, so the
+        # deterministic prune selects identical indices on each rank.
+        x, input_ids, pos_ids, T = _maybe_prune_prefill(ex, x, input_ids, pos_ids)
     elif vis_override is not None:
         if p2p_vis_rows > 0 and tp_ctx is not None and tp_ctx.rank == 0:
             tp_ctx.bcast_bf16_(vis_override)
         insert_vision(x, input_ids, vis_override, st.IMAGE_PAD_ID)
         pos_ids = compute_prefill_position_ids(input_ids, grid_thw, req.rope_pos)
         use_mrope = True
+        x, input_ids, pos_ids, T = _maybe_prune_prefill(ex, x, input_ids, pos_ids)
     elif pixel_values is not None and ex.w.vit is not None:
         if hasattr(ex, "_vit_ev0"):
             ex._vit_ev0.record()
@@ -1405,6 +1433,10 @@ def _prefill(input_ids, ex, req, pixel_values=None, grid_thw=None):
         # cursor rather than the token count — see Req.
         pos_ids = compute_prefill_position_ids(input_ids, grid_thw, req.rope_pos)
         use_mrope = True
+        # Vision-token pruning: compacts x/input_ids/pos_ids to the kept
+        # tokens (original M-RoPE coords preserved); T becomes the pruned
+        # length so kv_seq/req.pos/MTP/SASH bookkeeping stays consistent.
+        x, input_ids, pos_ids, T = _maybe_prune_prefill(ex, x, input_ids, pos_ids)
     else:
         ex._last_turn_vision = None
         use_mrope = False
@@ -1955,6 +1987,75 @@ def _vit_forward_eager(pixel_values, grid_thw, vit_w):
 VIT_GRAPH_MAX_SHAPES = 2
 
 
+def _vit_forward_stc(pixel_values, grid_thw, vit_w, cacher):
+    """STC-Cacher path: early blocks on all patches, the remaining blocks
+    only on changed patches, static frames fully reused.  Mirrors
+    :func:`_vit_forward_eager` exactly for the patch embedding and the
+    merge stage (both the BF16 and the FP8-kernel variants); only the
+    block stack is cached.  Note the L4/SM89 loader quantises the ViT to
+    FP8, so the FP8 branch is the one that normally runs.
+    """
+    M = vit_w.merge
+    is_bf16_vit = getattr(vit_w, "weight_quant", "fp8") == "w4a16"
+    use_fp8_kernels = (
+        not is_bf16_vit
+        and get_arch_profile(pixel_values.device).vit_fp8_opt
+        and vit_w.hidden <= 2048
+        and (vit_w.hidden // vit_w.heads) == 72
+    )
+
+    def run_blocks(x_sub, a, b, cos_sub, sin_sub, resume_h=None,
+                   emit_h=False):
+        if b <= a:
+            return x_sub
+        if is_bf16_vit:
+            for vb in vit_w.blocks[a:b]:
+                x_sub = _vit_block_bf16(x_sub, vb, cos_sub, sin_sub, vit_w)
+            return x_sub
+        if use_fp8_kernels:
+            return vit_blocks_forward_fp8(
+                x_sub, vit_w, cos_sub, sin_sub, tp_ctx=get_tp_ctx(),
+                start_block=a, end_block=b,
+                resume_h=resume_h, emit_h=emit_h)
+        for vb in vit_w.blocks[a:b]:
+            x_sub = _vit_block(x_sub, vb, cos_sub, sin_sub, vit_w)
+        return x_sub
+
+    x = F.linear(pixel_values, vit_w.patch_w, vit_w.patch_b)
+    outputs = []
+    offset = 0
+    segment = 0
+    cpu_grid = getattr(grid_thw, "_cpu_grid", None)
+    for (T, H, W) in (cpu_grid if cpu_grid is not None else grid_thw.tolist()):
+        n = T * H * W
+        xi = x[offset:offset + n]
+        pos = _vit_pos_embed(H, W, vit_w)
+        xi = xi.reshape(T, H * W, vit_w.hidden) + pos.unsqueeze(0)
+        xi = xi.reshape(n, vit_w.hidden)
+        cos, sin = _vit_rope(H, W, vit_w)
+        cos = cos.repeat(T, 1)
+        sin = sin.repeat(T, 1)
+        xi = cacher.run(xi, len(vit_w.blocks), run_blocks, cos, sin,
+                        segment=segment)
+        xi = F.layer_norm(xi, [vit_w.hidden], vit_w.mn_w, vit_w.mn_b)
+        xi = xi.view(T * (H // M) * (W // M), M * M * vit_w.hidden)
+        if is_bf16_vit:
+            xi = F.gelu(vit_w.mfc1_lin(xi), approximate='tanh')
+            xi = vit_w.mfc2_lin(xi)
+        else:
+            xi_fp8, sa = fp8_quant_tensor(xi)
+            xi = F.gelu(fp8_linear_tensor(xi_fp8, sa, vit_w.mfc1_fp8,
+                                          vit_w.mfc1_s) + vit_w.mfc1_b,
+                        approximate='tanh')
+            xi_fp8, sa = fp8_quant_tensor(xi)
+            xi = fp8_linear_tensor(xi_fp8, sa, vit_w.mfc2_fp8,
+                                   vit_w.mfc2_s) + vit_w.mfc2_b
+        outputs.append(xi)
+        offset += n
+        segment += 1
+    return torch.cat(outputs, dim=0)
+
+
 def vit_forward(pixel_values, grid_thw, vit_w):
     """Single-image graph cache for the serialized inference executor.
 
@@ -1963,6 +2064,11 @@ def vit_forward(pixel_values, grid_thw, vit_w):
     output is borrowed until the next call (prefill immediately copies it into
     its embedding tensor). Weights must remain immutable while graphs exist.
     """
+    _cacher = get_stc_cacher()
+    if _cacher is not None:
+        # STC-Cacher enabled: cached eager path (BF16 and FP8 ViT).  The
+        # CUDA graph path below is only used when the cacher is OFF.
+        return _vit_forward_stc(pixel_values, grid_thw, vit_w, _cacher)
     if torch.is_grad_enabled() or grid_thw.shape[0] != 1 or config.get_bool("DISABLE_CUDA_GRAPH"):
         return _vit_forward_eager(pixel_values, grid_thw, vit_w)
     cpu_grid = getattr(grid_thw, "_cpu_grid", None)
@@ -2109,6 +2215,9 @@ class GraphExecutor:
         self._last_turn_vision = None
         self._next_prefill_vision_embeds = None
         self._next_prefill_skip_lm_head = False
+        # Vision-token pruning (GeoPrune + STC-Pruner + sink compensation).
+        # Disabled unless VISION_PRUNE_KEEP_RATIO < 1.0; see kernels/vision_prune.py.
+        self.vision_pruner = VisionTokenPruner.from_env()
         self.tok           = torch.zeros(1, 4, dtype=torch.long, device=DEVICE)
         self.cos           = torch.zeros(4, ROT_DIMS, dtype=DTYPE, device=DEVICE)
         self.sin           = torch.zeros(4, ROT_DIMS, dtype=DTYPE, device=DEVICE)
@@ -2201,6 +2310,12 @@ class GraphExecutor:
         self._last_turn_vision = None
         self._next_prefill_vision_embeds = None
         self._next_prefill_skip_lm_head = False
+        _pruner = getattr(self, "vision_pruner", None)
+        if _pruner is not None:
+            _pruner.reset()  # STC-Pruner: next frame is spatial-only again
+        _cacher = get_stc_cacher()
+        if _cacher is not None:
+            _cacher.reset()  # STC-Cacher: next frame is a full ViT compute
         self.stream_copy.synchronize()           # drain any pending async copies first
         self.kv_seq.zero_()
         for conv, rec_in, *_ in self.dn.values():
