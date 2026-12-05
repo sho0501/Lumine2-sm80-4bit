@@ -80,10 +80,12 @@ from sash.kernels.w4a16_marlin import (
     resolve_vit_weight_dtype,
 )
 
-MODEL_PATH = config.get_str("MODEL_PATH") or ""
+from sash.model_resolve import resolve_model_path
+
+MODEL_PATH = resolve_model_path(config.get_str("MODEL_PATH") or "")
 if not MODEL_PATH:
     raise RuntimeError(
-        "MODEL_PATH environment variable must be set to a local model directory containing config.json"
+        "MODEL_PATH environment variable (or --model) must be set to a local model directory or HF repo ID"
     )
 TP_SIZE = get_tp_size()
 TP_RANK = get_tp_rank()

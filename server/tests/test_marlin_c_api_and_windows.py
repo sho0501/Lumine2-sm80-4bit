@@ -5,6 +5,7 @@ import ctypes
 import importlib
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import types
@@ -17,6 +18,7 @@ if __package__ in (None, ""):
 import torch
 import torch.nn.functional as F
 
+from sash import model_resolve
 from sash.kernels import marlin_c_loader as mcl
 from sash.kernels import sm120_fmha
 from sash.kernels import w4a16_marlin as w4m
@@ -248,6 +250,138 @@ class WindowsCompatTests(unittest.TestCase):
         self.assertIn("lumine2_marlin_win64.dll", text)
         self.assertIn("dumpbin /exports", text)
         self.assertIn("build_marlin.py", text)
+
+    def test_sdpa_kvcache_no_sync_avoids_host_copy_and_matches_reference(self):
+        torch.manual_seed(23)
+        bsz, q_len, hq, hkv, d, max_kv = 2, 4, 8, 2, 16, 16
+        q = torch.randn(bsz, q_len, hq, d, dtype=torch.float32)
+        k_new = torch.randn(bsz, q_len, hkv, d, dtype=torch.float32)
+        v_new = torch.randn(bsz, q_len, hkv, d, dtype=torch.float32)
+        k_cache = torch.zeros(bsz, max_kv, hkv, d, dtype=torch.float32)
+        v_cache = torch.zeros(bsz, max_kv, hkv, d, dtype=torch.float32)
+        k_prefix = torch.randn(bsz, 5, hkv, d, dtype=torch.float32)
+        v_prefix = torch.randn(bsz, 5, hkv, d, dtype=torch.float32)
+        k_cache[:, :5].copy_(k_prefix)
+        v_cache[:, :5].copy_(v_prefix)
+
+        k_cache_ref = k_cache.clone()
+        v_cache_ref = v_cache.clone()
+        seqlens = torch.tensor([5, 3], dtype=torch.int32)
+
+        with mock.patch.object(torch.Tensor, "tolist", side_effect=AssertionError("tolist forbidden!")), \
+             mock.patch.object(torch.Tensor, "item", side_effect=AssertionError("item forbidden!")):
+            out_nosync = ab._sdpa_kvcache_no_sync(
+                q, k_cache, v_cache, seqlens, k=k_new, v=v_new, softmax_scale=d ** -0.5, causal=True
+            )
+        out_ref = ab.sdpa_flash_attn_with_kvcache(
+            q, k_cache_ref, v_cache_ref, k=k_new, v=v_new, cache_seqlens=seqlens, causal=True
+        )
+        self.assertLess((out_nosync - out_ref).abs().max().item(), 1e-5)
+        self.assertLess((k_cache[:, :9] - k_cache_ref[:, :9]).abs().max().item(), 1e-6)
+        self.assertLess((v_cache[:, :9] - v_cache_ref[:, :9]).abs().max().item(), 1e-6)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+    def test_sdpa_kvcache_cuda_graph_capture_and_dynamic_seqlens_replay(self):
+        torch.manual_seed(31)
+        device = torch.device("cuda")
+        bsz, max_kv, hq, hkv, d = 1, 64, 16, 4, 256
+        k_cache = torch.zeros(bsz, max_kv, hkv, d, dtype=torch.bfloat16, device=device)
+        v_cache = torch.zeros(bsz, max_kv, hkv, d, dtype=torch.bfloat16, device=device)
+        k_init = torch.randn(bsz, 4, hkv, d, dtype=torch.bfloat16, device=device)
+        v_init = torch.randn(bsz, 4, hkv, d, dtype=torch.bfloat16, device=device)
+        k_cache[:, :4].copy_(k_init)
+        v_cache[:, :4].copy_(v_init)
+
+        static_q = torch.randn(bsz, 2, hq, d, dtype=torch.bfloat16, device=device)
+        static_k = torch.randn(bsz, 2, hkv, d, dtype=torch.bfloat16, device=device)
+        static_v = torch.randn(bsz, 2, hkv, d, dtype=torch.bfloat16, device=device)
+        static_seq = torch.tensor([4], dtype=torch.int32, device=device)
+
+        # Warmup outside graph
+        _ = ab.sdpa_flash_attn_with_kvcache(
+            static_q, k_cache, v_cache, k=static_k, v=static_v, cache_seqlens=static_seq, causal=True
+        )
+        torch.cuda.synchronize()
+        k_cache[:, :4].copy_(k_init)
+        v_cache[:, :4].copy_(v_init)
+
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            static_out = ab.sdpa_flash_attn_with_kvcache(
+                static_q, k_cache, v_cache, k=static_k, v=static_v, cache_seqlens=static_seq, causal=True
+            )
+
+        for cur_seq in (4, 6, 8):
+            k_step = torch.randn_like(static_k)
+            v_step = torch.randn_like(static_v)
+            q_step = torch.randn_like(static_q)
+            static_seq.fill_(cur_seq)
+            static_k.copy_(k_step)
+            static_v.copy_(v_step)
+            static_q.copy_(q_step)
+            graph.replay()
+            torch.cuda.synchronize()
+
+            # Explicit float32 reference over [0 .. cur_seq + 2)
+            k_full = k_cache[0, : cur_seq + 2].float().repeat_interleave(hq // hkv, dim=1)
+            v_full = v_cache[0, : cur_seq + 2].float().repeat_interleave(hq // hkv, dim=1)
+            sc = torch.matmul(q_step[0].float().transpose(0, 1), k_full.transpose(0, 1).transpose(-1, -2)) * (d ** -0.5)
+            r_idx = torch.arange(2, device=device).unsqueeze(1)
+            c_idx = torch.arange(cur_seq + 2, device=device).unsqueeze(0)
+            sc = sc.masked_fill(c_idx > (r_idx + cur_seq), float("-inf"))
+            ref = torch.matmul(torch.softmax(sc, dim=-1), v_full.transpose(0, 1)).transpose(0, 1)
+            self.assertLess((static_out[0].float() - ref).abs().max().item(), 2e-2)
+
+    def test_server_help_succeeds_without_model_path(self):
+        server_root = Path(__file__).resolve().parents[1]
+        env = dict(os.environ)
+        env.pop("MODEL_PATH", None)
+        proc = subprocess.run(
+            [sys.executable, "-m", "sash.server", "--help"],
+            cwd=server_root,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        self.assertIn("--model", proc.stdout)
+        self.assertIn("--host", proc.stdout)
+
+    def test_resolve_model_path_local_and_hf_repo(self):
+        with tempfile.TemporaryDirectory() as td:
+            self.assertEqual(model_resolve.resolve_model_path(td), str(Path(td).resolve()))
+
+            fake_hf = types.ModuleType("huggingface_hub")
+            calls: list[str] = []
+
+            def fake_snapshot_download(repo_id: str) -> str:
+                calls.append(repo_id)
+                return td
+
+            fake_hf.snapshot_download = fake_snapshot_download
+            env = dict(os.environ)
+            env.pop("HF_HUB_DISABLE_XET", None)
+            with mock.patch.dict(os.environ, env, clear=True), \
+                 mock.patch.dict(sys.modules, {"huggingface_hub": fake_hf}):
+                resolved = model_resolve.resolve_model_path("sho0501/Lumine2-EN-W4A16")
+                self.assertEqual(os.environ.get("HF_HUB_DISABLE_XET"), "1")
+            self.assertEqual(calls, ["sho0501/Lumine2-EN-W4A16"])
+            self.assertEqual(resolved, str(Path(td).resolve()))
+
+    def test_start_windows_bat_ascii_crlf_and_uv_flow(self):
+        bat_path = Path(__file__).resolve().parents[1] / "start_windows.bat"
+        self.assertTrue(bat_path.is_file())
+        raw = bat_path.read_bytes()
+        text = raw.decode("ascii")
+        self.assertIn(b"\r\n", raw)
+        self.assertEqual(raw.count(b"\n"), raw.count(b"\r\n"))
+        self.assertIn("uv venv --python 3.11 --python-preference only-managed .venv", text)
+        self.assertIn("uv sync", text)
+        self.assertIn("HF_HUB_DISABLE_XET=1", text)
+        self.assertIn("KV_CACHE_DTYPE=fp8", text)
+        self.assertIn("sho0501/Lumine2-EN-W4A16", text)
+        self.assertIn("lumine2_marlin_win64.dll", text)
 
 
 if __name__ == "__main__":

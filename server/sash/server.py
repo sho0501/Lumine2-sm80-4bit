@@ -87,6 +87,84 @@ except Exception:
     SizeDict = None
 from transformers.models.qwen2_vl.image_processing_qwen2_vl import smart_resize as _smart_resize
 
+def _build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "--model", "--model-path", dest="model_path", default=None,
+        help="Local model directory or Hugging Face repo ID (e.g. sho0501/Lumine2-EN-W4A16); overrides MODEL_PATH",
+    )
+    parser.add_argument("--host",            default="0.0.0.0")
+    parser.add_argument("--port",            type=int, default=8000)
+    parser.add_argument("--log-file",        default="server.jsonl",
+                        help="Path for structured JSONL log (appended, never truncated)")
+    parser.add_argument("--idle-reset-secs", type=float, default=10.0,
+                        help="Reset GDN/KV state after this many seconds of inactivity (default: 10; <= 0 disables)")
+    parser.add_argument("--stateless",  action="store_true",
+                        help="Reset session before every request (baseline eval mode)")
+    parser.add_argument("--kv-window", type=int, default=config.get_int("MAX_LEN"),
+                        help="Max KV tokens to keep in streaming mode; evict oldest turns above this (default: MAX_LEN, otherwise 131072)")
+    parser.add_argument(
+        "--reasoning", action=argparse.BooleanOptionalAction, default=True,
+        help=(
+            "Let the model think (default). Up to --reasoning-history-rounds thought "
+            "rounds are kept as a protected prefix with a clean GDN checkpoint; action "
+            "frames slide within --action-window-frames, and every new thought drops "
+            "them all and compacts itself into the prefix. --no-reasoning decodes every "
+            "request action-only and keeps a constant window of the newest frames"
+        ),
+    )
+    parser.add_argument(
+        "--action-window-frames", type=int, default=None,
+        help=(
+            "Frames kept in context, including the current one; older frames slide out "
+            "(default: ACTION_WINDOW_FRAMES, otherwise 120 with reasoning and 135 without)"
+        ),
+    )
+    parser.add_argument(
+        "--reasoning-history-rounds", type=int, default=None,
+        help="Thought rounds retained in the reasoning prefix "
+             "(default: REASONING_HISTORY_ROUNDS, otherwise 15); 0 disables history",
+    )
+    parser.add_argument(
+        "--force-thinking-steps", type=int, default=None,
+        help=(
+            "Force <|thought_start|> on turn N if the preceding N-1 turns did not "
+            "start thinking; thinking or a session reset restarts the count. "
+            "1 forces every turn; <= 0 disables forced thinking "
+            "(default: FORCE_THINKING_STEPS, otherwise 120 in reasoning mode)"
+        ),
+    )
+    parser.add_argument(
+        "--run-note",
+        default="",
+        help=(
+            "Free-text label recorded in the startup event (e.g. environment or "
+            "client pacing mode)"
+        ),
+    )
+    sampling_settings = (
+        "REASONING_TEMPERATURE", "REASONING_TOP_P",
+        "ACTION_TEMPERATURE", "ACTION_TOP_P",
+    )
+    for name in sampling_settings:
+        parser.add_argument(
+            "--" + name.lower().replace("_", "-"), type=float, default=None,
+            help=f"Override {name} (default: {config.get_float(name)}). "
+                 + ("Must be in (0, 1]." if name.endswith("TOP_P")
+                    else "Must be finite and positive."),
+        )
+    return parser
+
+
+if __name__ == "__main__":
+    if "-h" in sys.argv[1:] or "--help" in sys.argv[1:]:
+        _build_arg_parser().parse_args(sys.argv[1:])
+    _pre_args, _ = _build_arg_parser().parse_known_args(sys.argv[1:])
+    if _pre_args.model_path:
+        from sash.model_resolve import resolve_model_path
+
+        os.environ["MODEL_PATH"] = resolve_model_path(_pre_args.model_path)
+
 from sash import ENGINE, engine
 from sash.engine import GraphExecutor, Req, MODEL_PATH, DEVICE, DTYPE, _gumbel_argmax
 from sash.kernels import triton_jit_guard
@@ -2603,67 +2681,11 @@ async def health():
 # ── entry point ───────────────────────────────────────────────────────────────
 
 def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--host",            default="0.0.0.0")
-    parser.add_argument("--port",            type=int, default=8000)
-    parser.add_argument("--log-file",        default="server.jsonl",
-                        help="Path for structured JSONL log (appended, never truncated)")
-    parser.add_argument("--idle-reset-secs", type=float, default=10.0,
-                        help="Reset GDN/KV state after this many seconds of inactivity (default: 10; <= 0 disables)")
-    parser.add_argument("--stateless",  action="store_true",
-                        help="Reset session before every request (baseline eval mode)")
-    parser.add_argument("--kv-window", type=int, default=config.get_int("MAX_LEN"),
-                        help="Max KV tokens to keep in streaming mode; evict oldest turns above this (default: MAX_LEN, otherwise 131072)")
-    parser.add_argument(
-        "--reasoning", action=argparse.BooleanOptionalAction, default=True,
-        help=(
-            "Let the model think (default). Up to --reasoning-history-rounds thought "
-            "rounds are kept as a protected prefix with a clean GDN checkpoint; action "
-            "frames slide within --action-window-frames, and every new thought drops "
-            "them all and compacts itself into the prefix. --no-reasoning decodes every "
-            "request action-only and keeps a constant window of the newest frames"
-        ),
-    )
-    parser.add_argument(
-        "--action-window-frames", type=int, default=None,
-        help=(
-            "Frames kept in context, including the current one; older frames slide out "
-            "(default: ACTION_WINDOW_FRAMES, otherwise 120 with reasoning and 135 without)"
-        ),
-    )
-    parser.add_argument(
-        "--reasoning-history-rounds", type=int, default=None,
-        help="Thought rounds retained in the reasoning prefix "
-             "(default: REASONING_HISTORY_ROUNDS, otherwise 15); 0 disables history",
-    )
-    parser.add_argument(
-        "--force-thinking-steps", type=int, default=None,
-        help=(
-            "Force <|thought_start|> on turn N if the preceding N-1 turns did not "
-            "start thinking; thinking or a session reset restarts the count. "
-            "1 forces every turn; <= 0 disables forced thinking "
-            "(default: FORCE_THINKING_STEPS, otherwise 120 in reasoning mode)"
-        ),
-    )
-    parser.add_argument(
-        "--run-note",
-        default="",
-        help=(
-            "Free-text label recorded in the startup event (e.g. environment or "
-            "client pacing mode)"
-        ),
-    )
+    parser = _build_arg_parser()
     sampling_settings = (
         "REASONING_TEMPERATURE", "REASONING_TOP_P",
         "ACTION_TEMPERATURE", "ACTION_TOP_P",
     )
-    for name in sampling_settings:
-        parser.add_argument(
-            "--" + name.lower().replace("_", "-"), type=float, default=None,
-            help=f"Override {name} (default: {config.get_float(name)}). "
-                 + ("Must be in (0, 1]." if name.endswith("TOP_P")
-                    else "Must be finite and positive."),
-        )
     args = parser.parse_args()
     if not args.reasoning:
         for flag, value in (("--reasoning-history-rounds", args.reasoning_history_rounds),
