@@ -21,6 +21,7 @@ from sash import config
 
 
 _TRITON_KV_WS: dict[tuple, tuple[torch.Tensor, torch.Tensor]] = {}
+_SDPA_CHOICE: dict[tuple[int, torch.dtype, int, str], list | None] = {}
 
 
 if _HAS_TRITON:
@@ -251,6 +252,97 @@ def _expand_kv_heads(t: torch.Tensor, q_heads: int) -> torch.Tensor:
     return t.repeat_interleave(q_heads // kv_heads, dim=1)
 
 
+def _select_sdpa_backend(q_bhld: torch.Tensor, causal_kind: str):
+    """Benchmark FLASH / CUDNN / EFFICIENT SDPA once per (device, dtype, head_dim, causal_kind)."""
+    if not q_bhld.is_cuda or causal_kind not in ("bidir", "causal"):
+        return None
+    dev_idx = 0 if q_bhld.device.index is None else int(q_bhld.device.index)
+    key = (dev_idx, q_bhld.dtype, int(q_bhld.shape[-1]), causal_kind)
+    if key in _SDPA_CHOICE:
+        return _SDPA_CHOICE[key]
+    if torch.cuda.is_current_stream_capturing():
+        return None
+    try:
+        from torch.nn.attention import SDPBackend, sdpa_kernel
+    except ImportError:
+        _SDPA_CHOICE[key] = None
+        return None
+
+    candidates = [SDPBackend.FLASH_ATTENTION]
+    if hasattr(SDPBackend, "CUDNN_ATTENTION"):
+        candidates.append(SDPBackend.CUDNN_ATTENTION)
+    candidates.append(SDPBackend.EFFICIENT_ATTENTION)
+
+    dim = int(q_bhld.shape[-1])
+    sq = torch.empty((1, 16, 1024, dim), dtype=q_bhld.dtype, device=q_bhld.device)
+    sk = torch.empty((1, 16, 1024, dim), dtype=q_bhld.dtype, device=q_bhld.device)
+    sv = torch.empty((1, 16, 1024, dim), dtype=q_bhld.dtype, device=q_bhld.device)
+    is_causal = causal_kind == "causal"
+
+    best_backend = None
+    best_ms = float("inf")
+    for backend in candidates:
+        try:
+            with sdpa_kernel([backend]):
+                _ = F.scaled_dot_product_attention(sq, sk, sv, is_causal=is_causal)
+                torch.cuda.synchronize(q_bhld.device)
+                ev0 = torch.cuda.Event(enable_timing=True)
+                ev1 = torch.cuda.Event(enable_timing=True)
+                ev0.record()
+                for _ in range(3):
+                    _ = F.scaled_dot_product_attention(sq, sk, sv, is_causal=is_causal)
+                ev1.record()
+                torch.cuda.synchronize(q_bhld.device)
+                ms = float(ev0.elapsed_time(ev1))
+            if ms < best_ms:
+                best_ms = ms
+                best_backend = [backend]
+        except RuntimeError:
+            continue
+
+    del sq, sk, sv
+    _SDPA_CHOICE[key] = best_backend
+    return best_backend
+
+
+def _sdpa_fast(
+    q_bhld: torch.Tensor,
+    k_bhld: torch.Tensor,
+    v_bhld: torch.Tensor,
+    *,
+    causal: bool,
+    softmax_scale: float | None = None,
+    attn_mask=None,
+) -> torch.Tensor:
+    """Invoke PyTorch SDPA using the cached fastest kernel when applicable."""
+    causal_kind = "mask" if attn_mask is not None else ("causal" if causal else "bidir")
+    choice = _select_sdpa_backend(q_bhld, causal_kind)
+    if choice is not None:
+        try:
+            from torch.nn.attention import sdpa_kernel
+
+            with sdpa_kernel(choice):
+                return F.scaled_dot_product_attention(
+                    q_bhld,
+                    k_bhld,
+                    v_bhld,
+                    attn_mask=attn_mask,
+                    is_causal=causal if attn_mask is None else False,
+                    scale=softmax_scale,
+                )
+        except RuntimeError:
+            dev_idx = 0 if q_bhld.device.index is None else int(q_bhld.device.index)
+            _SDPA_CHOICE[(dev_idx, q_bhld.dtype, int(q_bhld.shape[-1]), causal_kind)] = None
+    return F.scaled_dot_product_attention(
+        q_bhld,
+        k_bhld,
+        v_bhld,
+        attn_mask=attn_mask,
+        is_causal=causal if attn_mask is None else False,
+        scale=softmax_scale,
+    )
+
+
 def _sdpa(
     q_bhld: torch.Tensor,
     k_bhld: torch.Tensor,
@@ -267,20 +359,28 @@ def _sdpa(
     v_exp = _expand_kv_heads(v_bhld, q_heads)
 
     if not causal or q_len <= 1:
-        return F.scaled_dot_product_attention(
-            q_bhld, k_exp, v_exp, is_causal=False, scale=softmax_scale
-        )
+        return _sdpa_fast(q_bhld, k_exp, v_exp, causal=False, softmax_scale=softmax_scale)
     if kv_len == q_len:
-        return F.scaled_dot_product_attention(
-            q_bhld, k_exp, v_exp, is_causal=True, scale=softmax_scale
+        return _sdpa_fast(q_bhld, k_exp, v_exp, causal=True, softmax_scale=softmax_scale)
+    # Bottom-right alignment: prefer flash/efficient AttentionBias when supported, else bool mask.
+    try:
+        from torch.nn.attention.bias import causal_lower_right
+
+        return _sdpa_fast(
+            q_bhld,
+            k_exp,
+            v_exp,
+            causal=False,
+            softmax_scale=softmax_scale,
+            attn_mask=causal_lower_right(q_len, kv_len),
         )
-    # Bottom-right alignment: query i attends to key j iff j <= i + (kv_len - q_len).
-    row_idx = torch.arange(q_len, device=q_bhld.device).unsqueeze(1)
-    col_idx = torch.arange(kv_len, device=q_bhld.device).unsqueeze(0)
-    mask = col_idx <= (row_idx + (kv_len - q_len))
-    return F.scaled_dot_product_attention(
-        q_bhld, k_exp, v_exp, attn_mask=mask, scale=softmax_scale
-    )
+    except (ImportError, RuntimeError):
+        row_idx = torch.arange(q_len, device=q_bhld.device).unsqueeze(1)
+        col_idx = torch.arange(kv_len, device=q_bhld.device).unsqueeze(0)
+        mask = col_idx <= (row_idx + (kv_len - q_len))
+        return _sdpa_fast(
+            q_bhld, k_exp, v_exp, causal=False, softmax_scale=softmax_scale, attn_mask=mask
+        )
 
 
 def sdpa_flash_attn_func(
@@ -299,6 +399,26 @@ def sdpa_flash_attn_func(
     v_t = v.transpose(1, 2)
     out = _sdpa(q_t, k_t, v_t, causal=causal, softmax_scale=softmax_scale)
     return out.transpose(1, 2).contiguous()
+
+
+def bidirectional_attention_into(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    out: torch.Tensor,
+) -> torch.Tensor:
+    """Compute bidirectional ``[N, H, D]`` attention directly into ``out`` without redundant copies."""
+    if flash_attn_func is sdpa_flash_attn_func:
+        o = _sdpa_fast(
+            q.transpose(0, 1).unsqueeze(0),
+            k.transpose(0, 1).unsqueeze(0),
+            v.transpose(0, 1).unsqueeze(0),
+            causal=False,
+        )
+        out.copy_(o[0].transpose(0, 1))
+        return out
+    out.copy_(flash_attn_func(q.unsqueeze(0), k.unsqueeze(0), v.unsqueeze(0), causal=False)[0])
+    return out
 
 
 def _triton_kvcache_attn(

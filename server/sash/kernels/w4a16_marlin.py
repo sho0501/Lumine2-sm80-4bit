@@ -995,7 +995,7 @@ class W4A16MarlinLinear:
         group_size: int = 128,
         zero_point: int = 8,
         backend: str | None = None,
-        prefill_fp8: bool | None = None,
+        prefill_fp8: bool | str | None = None,
     ):
         if w_packed.dtype != torch.int32 or w_packed.ndim != 2:
             raise ValueError(f"Expected 2D int32 w_packed, got {w_packed.dtype} {tuple(w_packed.shape)}")
@@ -1033,13 +1033,20 @@ class W4A16MarlinLinear:
         self._marlin_sort_idx = None
         self._marlin_ws = None
         is_cuda_device = self.w_packed.device.type == "cuda"
-        self._use_prefill_fp8 = (
-            bool(prefill_fp8)
-            if prefill_fp8 is not None
-            else (self.backend == "marlin" and is_cuda_device and resolve_w4a16_prefill_fp8())
-        )
+        self._stream_min_m = int(config.get_int("W4A16_STREAM_FP8_MIN_M"))
+        if isinstance(prefill_fp8, bool):
+            mode = "resident" if prefill_fp8 else "off"
+        elif isinstance(prefill_fp8, str):
+            mode = resolve_w4a16_prefill_fp8_mode(prefill_fp8)
+        elif self.backend == "marlin" and is_cuda_device:
+            mode = resolve_w4a16_prefill_fp8_mode()
+        else:
+            mode = "off"
+        self.prefill_fp8_mode = mode
+        self._use_prefill_fp8 = mode == "resident"
         self._prefill_fp8_w: torch.Tensor | None = None
         self._prefill_fp8_s: torch.Tensor | None = None
+        self._stream_fp8 = None
 
         if self.backend == "marlin":
             self._init_marlin_state()
@@ -1096,9 +1103,46 @@ class W4A16MarlinLinear:
                     zero_point=self.zero_point,
                 )
             self._prefill_fp8_w, self._prefill_fp8_s = fp8_quant_w_tensor_1d(w_bf16)
+        elif (
+            self.prefill_fp8_mode == "streaming"
+            and self.zero_point == 8
+            and self.out_features % 64 == 0
+            and self.in_features % 128 == 0
+            and self.group_size in (32, 64, 128)
+        ):
+            from sash.kernels.w4a16_stream_fp8 import StreamFP8Weight
+
+            if kind == "marlin_dll":
+                repack_fn = lambda q, k, n: ops.repack_gptq_int4(q, k, n)
+                stream_scales = self._marlin_s
+            else:
+                empty_perm = torch.empty(0, dtype=torch.int32, device=dev)
+                repack_fn = lambda q, k, n: ops.gptq_marlin_repack(q, empty_perm, k, n, 4)
+                stream_scales = scales_kn
+            self._stream_fp8 = StreamFP8Weight.build(
+                kind_key=kind,
+                repack_fn=repack_fn,
+                marlin_w=self._marlin_w,
+                scales_kn=stream_scales,
+                w_packed=self.w_packed,
+                w_scale=self.w_scale,
+                group_size=self.group_size,
+            )
+            if self._stream_fp8 is None:
+                self.prefill_fp8_mode = "off"
         # Release raw packed weights after repacking so Marlin does not double VRAM usage.
         self.w_packed = None
         self.w_scale = None
+
+    def fp8_prefill_ok(self, m: int) -> bool:
+        """Return True when FP8 prefill should run for ``m`` tokens (resident >= 64, streaming >= min_m)."""
+        if self._prefill_fp8_w is not None and m >= 64:
+            return True
+        return self._stream_fp8 is not None and m >= self._stream_min_m
+
+    @property
+    def has_fp8_prefill(self) -> bool:
+        return self._prefill_fp8_w is not None or self._stream_fp8 is not None
 
     def forward_fp8_tensor(
         self,
@@ -1107,14 +1151,20 @@ class W4A16MarlinLinear:
         orig_m: int,
         orig_shape: tuple[int, ...],
     ) -> torch.Tensor:
-        """Execute cached FP8 weight _scaled_mm from pre-quantized pad-16 activation."""
-        if self._prefill_fp8_w is None:
-            raise RuntimeError("forward_fp8_tensor called without cached _prefill_fp8_w")
+        """Execute FP8 weight _scaled_mm from pre-quantized pad-16 activation (resident or streaming)."""
+        if self._prefill_fp8_w is not None:
+            w_fp8 = self._prefill_fp8_w
+            w_scale = self._prefill_fp8_s
+        elif self._stream_fp8 is not None:
+            w_fp8 = self._stream_fp8.materialize()
+            w_scale = self._stream_fp8.w_scale
+        else:
+            raise RuntimeError("forward_fp8_tensor called without cached or streaming FP8 weights")
         out = torch._scaled_mm(
             x_fp8,
-            self._prefill_fp8_w.t(),
+            w_fp8.t(),
             scale_a=scale_a,
-            scale_b=self._prefill_fp8_s,
+            scale_b=w_scale,
             out_dtype=torch.bfloat16,
             use_fast_accum=True,
         )[:orig_m]
@@ -1124,7 +1174,7 @@ class W4A16MarlinLinear:
         if self.backend == "marlin":
             orig = x.shape
             x2d = x.reshape(-1, self.in_features).contiguous()
-            if self._prefill_fp8_w is not None and x2d.shape[0] >= 64:
+            if self.fp8_prefill_ok(x2d.shape[0]):
                 x_fp8, sa = _fp8_quant_tensor_pad16(x2d)
                 return self.forward_fp8_tensor(x_fp8, sa, x2d.shape[0], orig)
             if self._marlin_kind == "marlin_dll":
@@ -1420,6 +1470,36 @@ def resolve_vit_weight_dtype(
 W4A16_PREFILL_FP8_AUTO_VRAM_BYTES = 20_000_000_000
 
 
+def resolve_w4a16_prefill_fp8_mode(
+    requested: str | bool | None = None,
+    *,
+    total_vram_bytes: int | None = None,
+    supports_fp8: bool | None = None,
+    environ=None,
+) -> str:
+    """Resolve W4A16 prefill FP8 mode: ``'resident'``, ``'streaming'``, or ``'off'``."""
+    fp8_ok = _hw_supports_fp8() if supports_fp8 is None else bool(supports_fp8)
+    if isinstance(requested, bool):
+        return "resident" if (requested and fp8_ok) else "off"
+    raw = config.get_str("W4A16_PREFILL_FP8", environ=environ) if requested is None else str(requested)
+    val = ("auto" if raw is None else str(raw)).strip().lower()
+    if val in _TRUE_VALUES or val == "resident":
+        return "resident" if fp8_ok else "off"
+    if val in _FALSE_VALUES:
+        return "off"
+    if val in ("streaming", "stream"):
+        return "streaming" if fp8_ok else "off"
+    if val != "auto":
+        raise ValueError(f"W4A16_PREFILL_FP8={raw!r}; use auto, 1, 0, or streaming")
+    if not fp8_ok:
+        return "off"
+    if total_vram_bytes is None:
+        if not torch.cuda.is_available():
+            return "off"
+        total_vram_bytes = int(torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory)
+    return "resident" if int(total_vram_bytes) >= W4A16_PREFILL_FP8_AUTO_VRAM_BYTES else "streaming"
+
+
 def resolve_w4a16_prefill_fp8(
     requested: str | bool | None = None,
     *,
@@ -1427,25 +1507,16 @@ def resolve_w4a16_prefill_fp8(
     supports_fp8: bool | None = None,
     environ=None,
 ) -> bool:
-    """Resolve whether W4A16 caches FP8 weights for large-M (M >= 64) prefill via torch._scaled_mm."""
-    fp8_ok = _hw_supports_fp8() if supports_fp8 is None else bool(supports_fp8)
-    if isinstance(requested, bool):
-        return bool(requested and fp8_ok)
-    raw = config.get_str("W4A16_PREFILL_FP8", environ=environ) if requested is None else str(requested)
-    val = ("auto" if raw is None else str(raw)).strip().lower()
-    if val in _TRUE_VALUES:
-        return fp8_ok
-    if val in _FALSE_VALUES:
-        return False
-    if val != "auto":
-        raise ValueError(f"W4A16_PREFILL_FP8={raw!r}; use auto, 1, or 0")
-    if not fp8_ok:
-        return False
-    if total_vram_bytes is None:
-        if not torch.cuda.is_available():
-            return False
-        total_vram_bytes = int(torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory)
-    return int(total_vram_bytes) >= W4A16_PREFILL_FP8_AUTO_VRAM_BYTES
+    """Resolve whether W4A16 caches resident FP8 weights for large-M prefill (``== 'resident'``)."""
+    return (
+        resolve_w4a16_prefill_fp8_mode(
+            requested=requested,
+            total_vram_bytes=total_vram_bytes,
+            supports_fp8=supports_fp8,
+            environ=environ,
+        )
+        == "resident"
+    )
 
 
 def embed_lookup(input_ids: torch.Tensor, embed_weight: torch.Tensor) -> torch.Tensor:

@@ -24,7 +24,9 @@ from sash.kernels.arch_profile import get_arch_profile
 from sash.kernels.fp8_fallback import (
     fp8_linear_rowwise_fallback,
     probe_scaled_mm_capabilities,
+    probe_unit_bf16_scaled_mm,
 )
+from sash.kernels import w4a16_stream_fp8
 from sash.kernels.attention_backend import (
     ATTENTION_BACKEND,  # reported by the server's /health
     flash_attn_func,
@@ -251,6 +253,9 @@ _UNIT_SCALE = torch.ones(1, dtype=torch.float32, device=DEVICE)
 _SUPPORTS_ROWWISE_SCALED_MM, _SUPPORTS_UNIT_SCALED_MM = probe_scaled_mm_capabilities(
     DEVICE, out_dtype=DTYPE, use_fast_accum=_USE_FAST_ACCUM
 )
+_SUPPORTS_UNIT_BF16_SCALED_MM = (not _SUPPORTS_ROWWISE_SCALED_MM) and probe_unit_bf16_scaled_mm(
+    DEVICE, out_dtype=DTYPE, use_fast_accum=_USE_FAST_ACCUM
+)
 
 def _use_tens_f32_fp8(M: int, K: int, N: int) -> bool:
     return M >= 64 and not (K == 4096 and N == 10304)
@@ -259,6 +264,12 @@ def _fp8_mm_raw(x2d, w_fp8):
     return torch._scaled_mm(
         x2d, w_fp8.t(), scale_a=_UNIT_SCALE, scale_b=_UNIT_SCALE,
         out_dtype=torch.float32, use_fast_accum=_USE_FAST_ACCUM,
+    )
+
+def _fp8_mm_raw_bf16(x2d, w_fp8):
+    return torch._scaled_mm(
+        x2d, w_fp8.t(), scale_a=_UNIT_SCALE, scale_b=_UNIT_SCALE,
+        out_dtype=DTYPE, use_fast_accum=_USE_FAST_ACCUM,
     )
 
 def _fp8_linear_or_raw(x_fp8, scale_a, w_fp8, scale_s, raw_ok: bool = False):
@@ -286,6 +297,7 @@ def _fp8_linear_or_raw(x_fp8, scale_a, w_fp8, scale_s, raw_ok: bool = False):
         mm_raw_fn=_fp8_mm_raw,
         epilogue_fn=fp8_epilogue_scale,
         raw_ok=raw_ok,
+        mm_raw_bf16_fn=_fp8_mm_raw_bf16 if _SUPPORTS_UNIT_BF16_SCALED_MM else None,
     )
 
 def fp8_linear(x_fp8, scale_a, w_fp8, scale_s):
@@ -722,12 +734,19 @@ def _load_weights_w4a16(path, sd):
         )
     else:
         vit_q = "none"
-    prefill_fp8 = bool(
-        w.layers and getattr(w.layers[0].gateup_w4, "_prefill_fp8_w", None) is not None
+    prefill_fp8_mode = (
+        getattr(w.layers[0].gateup_w4, "prefill_fp8_mode", "off")
+        if w.layers
+        else "off"
+    )
+    scratch_desc = (
+        f" ({w4a16_stream_fp8.stream_scratch_bytes(DEVICE) / (1024 ** 2):.1f} MB scratch)"
+        if prefill_fp8_mode == "streaming"
+        else ""
     )
     print(
         f"[load_weights] W4A16 checkpoint loaded (group_size={group_size}, backend={backend_desc}, "
-        f"prefill_fp8={prefill_fp8}, vit={vit_q}, embed_dev={w.embed.device.type})",
+        f"prefill_fp8={prefill_fp8_mode}{scratch_desc}, vit={vit_q}, embed_dev={w.embed.device.type})",
         flush=True,
     )
     del sd; gc.collect()
@@ -1064,6 +1083,11 @@ def _prof_end(ex, name: str, ev0) -> None:
     ex._prefill_prof_records.append((name, ev0, ev1))
 
 
+def _w4_fp8_ok(lin, m: int) -> bool:
+    fn = getattr(lin, "fp8_prefill_ok", None)
+    return bool(fn(m)) if fn is not None else False
+
+
 def attn_prefill_w4a16(
     h_bf16, lw, ex, i, rope_cos, rope_sin, kv_start, *,
     h_fp8=None, h_sa=None, orig_shape=None,
@@ -1101,7 +1125,7 @@ def attn_prefill_w4a16(
     if ev is not None:
         _prof_end(ex, "attn_fa_ms", ev)
 
-    use_o_fp8 = m_tokens >= 64 and getattr(lw.o_w4, "_prefill_fp8_w", None) is not None
+    use_o_fp8 = _w4_fp8_ok(lw.o_w4, m_tokens)
     ev = _prof_begin(ex)
     if use_o_fp8:
         go_fp8, go_sa = fused_sigmoid_mul_fp8_tensor_pad16(out.reshape(B, T, -1), gate.view(B, T, -1))
@@ -1164,7 +1188,7 @@ def dn_prefill_w4a16(h_bf16, lw, ex, i, *, h_fp8=None, h_sa=None):
     rec_in.copy_(state)
     _prof_end(ex, "gdn_chunk_ms", ev)
 
-    use_out_fp8 = m_tokens >= 64 and getattr(lw.out_w4, "_prefill_fp8_w", None) is not None
+    use_out_fp8 = _w4_fp8_ok(lw.out_w4, m_tokens)
     ev = _prof_begin(ex)
     z4d = z.view(B, T, LOCAL_DN_VAL_HEADS, DN_DIM)
     if use_out_fp8:
@@ -1195,12 +1219,11 @@ def dn_prefill_w4a16(h_bf16, lw, ex, i, *, h_fp8=None, h_sa=None):
 def _prefill_layers_w4a16(x, ex, rope_cos, rope_sin, kv_start):
     B, T, _ = x.shape
     m_tokens = B * T
-    fp8_pf = m_tokens >= 64
     prev_down = None
     for i, lw in enumerate(ex.w.layers):
         is_attn = i in ATTN_LAYERS
         in_proj = lw.qkv_w4 if is_attn else lw.in_qkvz_w4
-        use_norm1_fp8 = fp8_pf and getattr(in_proj, "_prefill_fp8_w", None) is not None
+        use_norm1_fp8 = _w4_fp8_ok(in_proj, m_tokens)
         ev = _prof_begin(ex)
         if use_norm1_fp8:
             if prev_down is None:
@@ -1230,7 +1253,7 @@ def _prefill_layers_w4a16(x, ex, rope_cos, rope_sin, kv_start):
         else:
             h_res = dn_prefill_w4a16(h_bf16, lw, ex, i, h_fp8=h_fp8, h_sa=h_sa)
 
-        use_gateup_fp8 = fp8_pf and getattr(lw.gateup_w4, "_prefill_fp8_w", None) is not None
+        use_gateup_fp8 = _w4_fp8_ok(lw.gateup_w4, m_tokens)
         ev = _prof_begin(ex)
         if use_gateup_fp8:
             h2_fp8, h2_sa = fused_add_gemma_rms_norm_fp8_tensor_pad16(x, h_res, lw.norm2)
@@ -1246,7 +1269,7 @@ def _prefill_layers_w4a16(x, ex, rope_cos, rope_sin, kv_start):
         )
         _prof_end(ex, "mlp_gateup_ms", ev)
 
-        use_down_fp8 = fp8_pf and getattr(lw.down_w4, "_prefill_fp8_w", None) is not None
+        use_down_fp8 = _w4_fp8_ok(lw.down_w4, m_tokens)
         ev = _prof_begin(ex)
         gate, up = gu.chunk(2, dim=-1)
         if use_down_fp8:

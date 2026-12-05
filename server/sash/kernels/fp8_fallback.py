@@ -61,6 +61,31 @@ def probe_scaled_mm_capabilities(
     return supports_rowwise, supports_unit_fp32
 
 
+def probe_unit_bf16_scaled_mm(
+    device: torch.device | str,
+    out_dtype: torch.dtype = torch.bfloat16,
+    use_fast_accum: bool = True,
+) -> bool:
+    """Return True if unit-scale ``torch._scaled_mm(..., out_dtype=out_dtype)`` works on ``device``."""
+    if not hasattr(torch, "_scaled_mm"):
+        return False
+    a = torch.zeros((16, 16), device=device, dtype=torch.float8_e4m3fn)
+    b = torch.zeros((16, 16), device=device, dtype=torch.float8_e4m3fn)
+    s_unit = torch.ones(1, device=device, dtype=torch.float32)
+    try:
+        torch._scaled_mm(
+            a,
+            b.t(),
+            scale_a=s_unit,
+            scale_b=s_unit,
+            out_dtype=out_dtype,
+            use_fast_accum=use_fast_accum,
+        )
+        return True
+    except (RuntimeError, NotImplementedError, TypeError):
+        return False
+
+
 def fp8_linear_rowwise_fallback(
     x2d: torch.Tensor,
     scale_a: torch.Tensor,
@@ -73,12 +98,15 @@ def fp8_linear_rowwise_fallback(
     mm_raw_fn: Optional[Callable[[torch.Tensor, torch.Tensor], torch.Tensor]] = None,
     epilogue_fn: Optional[Callable[..., torch.Tensor]] = None,
     raw_ok: bool = False,
+    mm_raw_bf16_fn: Optional[Callable[[torch.Tensor, torch.Tensor], torch.Tensor]] = None,
 ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
     """Compute FP8 linear when row-wise ``torch._scaled_mm`` is unavailable.
 
     Fast path (CUDA Graph safe, keeps 1-byte FP8 weights on Tensor Cores):
-    pads rows to a multiple of 16 when needed, runs unit-scale FP32 ``_scaled_mm``,
-    slices back to ``M``, and applies ``fp8_epilogue_scale`` (or returns raw tuple).
+    pads rows to a multiple of 16 when needed, runs unit-scale ``_scaled_mm``
+    (using ``mm_raw_bf16_fn`` when ``raw_ok=False`` and provided to cut write
+    bandwidth, otherwise ``mm_raw_fn``), slices back to ``M``, and applies
+    ``fp8_epilogue_scale`` (or returns raw tuple).
 
     Safe fallback: dequantizes activations/weights to ``out_dtype`` and runs
     ``F.linear``.
@@ -86,9 +114,10 @@ def fp8_linear_rowwise_fallback(
     M, K = x2d.shape
     N = w_fp8.shape[0]
 
+    raw_fn = mm_raw_bf16_fn if (not raw_ok and mm_raw_bf16_fn is not None) else mm_raw_fn
     if (
-        supports_unit_fp32
-        and mm_raw_fn is not None
+        (supports_unit_fp32 or (not raw_ok and mm_raw_bf16_fn is not None))
+        and raw_fn is not None
         and (raw_ok or epilogue_fn is not None)
         and K % 16 == 0
         and N % 16 == 0
@@ -101,7 +130,7 @@ def fp8_linear_rowwise_fallback(
             x_in[:M].copy_(x2d)
         else:
             x_in = x2d
-        raw = mm_raw_fn(x_in, w_fp8)
+        raw = raw_fn(x_in, w_fp8)
         if m_pad != M:
             raw = raw[:M]
         if raw_ok:

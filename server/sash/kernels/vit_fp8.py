@@ -410,6 +410,7 @@ def vit_blocks_forward_fp8(
     d_pad_fc2 = int(blocks[0].fc2_fp8.shape[1])
     block_d = max(128, triton.next_power_of_2(D))
     block_d_attn = max(128, triton.next_power_of_2(D_attn))
+    block_qkv = triton.next_power_of_2(3 * D_attn)
     assert block_d <= 2048, f"hidden dim {D} exceeds single-CTA LN block"
 
     (
@@ -426,7 +427,7 @@ def vit_blocks_forward_fp8(
     attn_grid = (triton.cdiv(N, 64), H)
 
     if not use_split96:
-        from sash.kernels.attention_backend import flash_attn_func
+        from sash.kernels.attention_backend import bidirectional_attention_into
         from sash.kernels.kernels import fused_vit_qkv_bias_rope
 
     # Initial LayerNorm + RowFP8 for block 0 (no residual add).
@@ -459,10 +460,12 @@ def vit_blocks_forward_fp8(
                 num_warps=4, num_stages=3,
             )
         else:
-            qkv_scaled = (qkv_raw.float() * (h_sc[:, None] * vb.qkv_s)).to(torch.bfloat16)
-            q, k, v = fused_vit_qkv_bias_rope(qkv_scaled, vb.qkv_b, cos, sin, H)
-            attn_out = flash_attn_func(q.unsqueeze(0), k.unsqueeze(0), v.unsqueeze(0), causal=False)[0]
-            attn_bf16.copy_(attn_out.reshape(N, D_attn))
+            assert qkv_raw.is_contiguous()
+            _vit_scale_raw_bf16_inplace[(N,)](
+                qkv_raw, h_sc, vb.qkv_s, N, D=3 * D_attn, BLOCK=block_qkv, num_warps=8
+            )
+            q, k, v = fused_vit_qkv_bias_rope(qkv_raw, vb.qkv_b, cos, sin, H)
+            bidirectional_attention_into(q, k, v, attn_bf16.view(N, H, HD))
         _vit_row_fp8_quant[(N,)](
             attn_bf16, attn_fp8, h_sc, N, D=D_attn, BLOCK=block_d_attn, num_warps=4,
         )

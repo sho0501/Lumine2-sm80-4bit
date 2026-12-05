@@ -200,12 +200,20 @@ SETTINGS: tuple[Setting, ...] = (
        "在不支持 FP8 的 >= 14 GB 显存 GPU 上解压为 BF16（cuBLAS），在 <= 12 GB GPU 上保留 INT8 W8A16；fp8、bf16 或 w8a16 可强制指定。",
        advanced=True, choices=("auto", "fp8", "bf16", "w8a16")),
     _s("W4A16_PREFILL_FP8", "str", "auto", HARDWARE,
-       "Use cached per-channel FP8 weights + torch._scaled_mm for W4A16 prefill (M >= 64) on FP8-capable GPUs "
-       "while keeping Marlin W4A16 for decode. auto enables on SM89+ with >= 20 GB VRAM (e.g. L4 / RTX 4090); "
-       "1/0 forces on/off.",
-       "在支持 FP8 的 GPU 上，为 W4A16 预填充（M >= 64）缓存按通道 FP8 权重并调用 torch._scaled_mm，"
-       "同时解码阶段仍保持 Marlin W4A16。auto 在 SM89+ 且总显存 >= 20 GB（如 L4 / RTX 4090）时自动启用；1/0 强制开启或关闭。",
-       advanced=True, choices=("auto", "0", "1", "false", "true", "off", "on", "no", "yes")),
+       "Use FP8 Tensor Core GEMMs (torch._scaled_mm) for W4A16 prefill while keeping Marlin W4A16 for decode. "
+       "auto enables resident cached per-tensor FP8 weights on SM89+ with >= 20 GB VRAM (e.g. L4 / RTX 4090) "
+       "and streaming 1-layer FP8 weights (shared ~1-layer scratch unpacking Marlin INT4 -> FP8 on the fly) "
+       "on SM89+ with < 20 GB VRAM (e.g. RTX 4070 12 GB); streaming/1/0 forces streaming, resident, or off.",
+       "为 W4A16 预填充启用 FP8 Tensor Core（torch._scaled_mm），同时解码阶段保持 Marlin W4A16。"
+       "auto 在显存 >= 20 GB 的 SM89+ GPU（如 L4 / RTX 4090）上常驻按张量 FP8 权重；"
+       "在显存 < 20 GB 的 SM89+ GPU（如 RTX 4070 12 GB）上自动启用流式单层 FP8（共享约单层大小的临时缓冲，"
+       "按层将 Marlin INT4 实时展开为 FP8）；streaming/1/0 可强制开启流式、常驻或关闭。",
+       advanced=True, choices=("auto", "streaming", "stream", "resident", "0", "1", "false", "true", "off", "on", "no", "yes")),
+    _s("W4A16_STREAM_FP8_MIN_M", "int", "256", HARDWARE,
+       "Minimum prefill token count M required before streaming 1-layer FP8 prefill is used "
+       "(below this threshold, Marlin W4A16 is used directly).",
+       "启用流式单层 FP8 预填充的最小 token 数 M 阈值（低于该阈值时直接使用 Marlin W4A16）。",
+       advanced=True),
     _s("ATTENTION_BACKEND", "str", None, HARDWARE,
        "Prefill attention: fa3 (Hopper), fa2, or sdpa (PyTorch fallback). Default: fa3 on SM90, fa2 elsewhere.",
        "预填充注意力后端，可选 fa3（Hopper）、fa2 或 sdpa（PyTorch 回退）。默认在 SM90 上使用 fa3，在其他 GPU 上使用 fa2。"),

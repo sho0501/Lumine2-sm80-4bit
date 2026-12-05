@@ -479,6 +479,96 @@ class WindowsCompatTests(unittest.TestCase):
 
             self.assertEqual(seen_rows[-1], ((m + 15) // 16) * 16)
 
+    def test_bidirectional_attention_into_and_sdpa_lower_right_parity(self):
+        torch.manual_seed(55)
+        n, h, d = 37, 4, 72
+        q = torch.randn(n, h, d, dtype=torch.float32)
+        k = torch.randn(n, h, d, dtype=torch.float32)
+        v = torch.randn(n, h, d, dtype=torch.float32)
+        out = torch.empty(n, h, d, dtype=torch.float32)
+
+        with mock.patch.object(ab, "flash_attn_func", ab.sdpa_flash_attn_func):
+            res = ab.bidirectional_attention_into(q, k, v, out)
+        self.assertIs(res, out)
+
+        qh = q.transpose(0, 1)
+        kh = k.transpose(0, 1)
+        vh = v.transpose(0, 1)
+        ref_h = torch.matmul(torch.softmax(torch.matmul(qh, kh.transpose(-1, -2)) * (d ** -0.5), dim=-1), vh)
+        ref = ref_h.transpose(0, 1)
+        self.assertLess((out - ref).abs().max().item(), 1e-5)
+
+        q_c = torch.randn(1, h, 5, d, dtype=torch.float32)
+        k_c = torch.randn(1, h, 12, d, dtype=torch.float32)
+        v_c = torch.randn(1, h, 12, d, dtype=torch.float32)
+        out_c = ab._sdpa(q_c, k_c, v_c, causal=True)
+        r_idx = torch.arange(5).unsqueeze(1)
+        c_idx = torch.arange(12).unsqueeze(0)
+        mask = c_idx <= (r_idx + 7)
+        ref_c = F.scaled_dot_product_attention(q_c, k_c, v_c, attn_mask=mask)
+        self.assertLess((out_c - ref_c).abs().max().item(), 1e-5)
+
+    def test_fp8_fallback_unit_bf16_probe_and_raw_ok_dispatch(self):
+        with mock.patch.object(
+            torch,
+            "_scaled_mm",
+            side_effect=lambda a, b_t, **kw: torch.zeros((a.shape[0], b_t.shape[1]), dtype=kw["out_dtype"]),
+            create=True,
+        ):
+            self.assertTrue(fp8_fallback.probe_unit_bf16_scaled_mm("cpu", out_dtype=torch.bfloat16))
+
+        with mock.patch.object(
+            torch,
+            "_scaled_mm",
+            side_effect=RuntimeError("bf16 unit scaled_mm unsupported"),
+            create=True,
+        ):
+            self.assertFalse(fp8_fallback.probe_unit_bf16_scaled_mm("cpu", out_dtype=torch.bfloat16))
+
+        torch.manual_seed(77)
+        m, k, n = 16, 32, 48
+        x = (torch.randn(m, k) * 0.5).clamp(-4.0, 4.0).to(torch.float8_e4m3fn)
+        w = (torch.randn(n, k) * 0.5).clamp(-4.0, 4.0).to(torch.float8_e4m3fn)
+        sa = torch.rand(m, 1, dtype=torch.float32) + 0.25
+        sb = torch.rand(1, n, dtype=torch.float32) + 0.25
+        calls: list[str] = []
+
+        def fake_mm_f32(x_in: torch.Tensor, w_in: torch.Tensor) -> torch.Tensor:
+            calls.append("f32")
+            return x_in.float() @ w_in.float().t()
+
+        def fake_mm_bf16(x_in: torch.Tensor, w_in: torch.Tensor) -> torch.Tensor:
+            calls.append("bf16")
+            return (x_in.float() @ w_in.float().t()).to(torch.bfloat16)
+
+        def fake_epilogue(raw: torch.Tensor, s_a: torch.Tensor, s_b: torch.Tensor, *, out_dtype: torch.dtype):
+            return (raw.float() * s_a.reshape(-1, 1) * s_b.reshape(1, -1)).to(out_dtype)
+
+        out = fp8_fallback.fp8_linear_rowwise_fallback(
+            x, sa, w, sb, (1, m, n),
+            out_dtype=torch.bfloat16,
+            supports_unit_fp32=True,
+            mm_raw_fn=fake_mm_f32,
+            mm_raw_bf16_fn=fake_mm_bf16,
+            epilogue_fn=fake_epilogue,
+            raw_ok=False,
+        )
+        self.assertEqual(calls, ["bf16"])
+        ref = (x.float() * sa) @ (w.float() * sb.t()).t()
+        self.assertLess((out.reshape(m, n).float() - ref).abs().max().item(), 0.25)
+
+        raw_out = fp8_fallback.fp8_linear_rowwise_fallback(
+            x, sa, w, sb, (1, m, n),
+            out_dtype=torch.bfloat16,
+            supports_unit_fp32=True,
+            mm_raw_fn=fake_mm_f32,
+            mm_raw_bf16_fn=fake_mm_bf16,
+            epilogue_fn=fake_epilogue,
+            raw_ok=True,
+        )
+        self.assertEqual(calls, ["bf16", "f32"])
+        self.assertEqual(raw_out[0].dtype, torch.float32)
+
 
 if __name__ == "__main__":
     unittest.main()

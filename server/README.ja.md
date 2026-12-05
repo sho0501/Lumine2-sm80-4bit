@@ -66,6 +66,8 @@ WSL2 / Linux ターミナルで `server/` に入り、`install.sh` を実行し�
 bash install.sh --model-path /path/to/model
 ```
 
+> **12 GB クラス SM89+ GPU（RTX 4070 等）:** `W4A16_PREFILL_FP8=auto` により、約 1 層分の共通スクラッチ（約 96 MB）だけを使って Marlin INT4 重みをオンザフライで FP8 Tensor Core へ展開する **Streaming 1-Layer FP8 Prefill** が自動有効になります（VRAM 常駐増なし）。
+
 <a id="step-2"></a>
 
 ### 1.2 Server の起動

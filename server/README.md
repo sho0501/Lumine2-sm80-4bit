@@ -65,6 +65,8 @@ Replace the model path with your checkpoint directory, or omit `--model-path` to
 
 Continue after `Server installation complete` appears.
 
+> **SM89+ < 20 GB GPUs (e.g. RTX 4070 12 GB):** `W4A16_PREFILL_FP8=auto` automatically enables **streaming 1-layer FP8 prefill**, reusing a single ~1-layer scratch buffer (~96 MB) to unpack Marlin INT4 weights on the fly into FP8 Tensor Cores without resident VRAM growth.
+
 <a id="step-2"></a>
 
 ### 1.2 Start Server
