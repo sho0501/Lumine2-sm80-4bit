@@ -548,6 +548,12 @@ KV cache precision, attention backends and architecture-specific kernel switches
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">Disable ViT/<wbr>decode/<wbr>MTP CUDA graph capture and run in eager mode for debugging/<wbr>validation. <em>(advanced)</em></td>
     </tr>
     <tr>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">EMBED_<wbr>TOKENS_<wbr>CPU</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">bool</td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">0</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">Keep embed_<wbr>tokens in pinned CPU RAM and transfer only looked-up rows to GPU (saves ~1.5-2 GB VRAM with zero precision loss; implies DISABLE_<wbr>CUDA_<wbr>GRAPH=1). <em>(advanced)</em></td>
+    </tr>
+    <tr>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">SM90_<wbr>FA3_<wbr>KV</code></td>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">bool</td>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">1</code></td>

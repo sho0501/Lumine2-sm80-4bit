@@ -181,6 +181,11 @@ SETTINGS: tuple[Setting, ...] = (
        "Disable ViT/decode/MTP CUDA graph capture and run in eager mode for debugging/validation.",
        "禁用 ViT/解码/MTP 的 CUDA 图捕获，以 Eager 模式运行用于调试与数值验证。",
        advanced=True),
+    _s("EMBED_TOKENS_CPU", "bool", "0", HARDWARE,
+       "Keep embed_tokens in pinned CPU RAM and transfer only looked-up rows to GPU "
+       "(saves ~1.5-2 GB VRAM with zero precision loss; implies DISABLE_CUDA_GRAPH=1).",
+       "将 embed_tokens 保留在锁页 CPU 内存中，仅将查表得到的词向量传回 GPU（可节省约 1.5-2 GB 显存且零精度损失；会自动禁用 CUDA 图）。",
+       advanced=True),
     _s("ATTENTION_BACKEND", "str", None, HARDWARE,
        "Prefill attention: fa3 (Hopper) or fa2. Default: fa3 on SM90, fa2 elsewhere.",
        "预填充注意力后端，可选 fa3（Hopper）或 fa2。默认在 SM90 上使用 fa3，在其他 GPU 上使用 fa2。"),

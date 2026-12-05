@@ -13,6 +13,12 @@ assert SPEC is not None and SPEC.loader is not None
 MOD = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(MOD)
 
+QUANTIZER_PATH = REPO_ROOT / "colab" / "quantize_lumine2_w4a16.py"
+Q_SPEC = importlib.util.spec_from_file_location("quantize_lumine2_w4a16", QUANTIZER_PATH)
+assert Q_SPEC is not None and Q_SPEC.loader is not None
+QMOD = importlib.util.module_from_spec(Q_SPEC)
+Q_SPEC.loader.exec_module(QMOD)
+
 
 def _touch_valid_wheel(path: Path) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -166,6 +172,26 @@ class TestColabInstaller(unittest.TestCase):
         abi_drifted = dict(before, cxx11abi="FALSE")
         with self.assertRaises(RuntimeError):
             MOD.verify_torch_match(before, abi_drifted)
+
+    def test_validate_gpu_capability_rejects_t4_and_accepts_sm80_plus(self):
+        MOD.validate_gpu_capability(None, None)
+        MOD.validate_gpu_capability((8, 0), "NVIDIA A100")
+        MOD.validate_gpu_capability((8, 9), "NVIDIA L4")
+        with self.assertRaises(RuntimeError) as ctx:
+            MOD.validate_gpu_capability((7, 5), "Tesla T4")
+        self.assertIn("L4 or A100", str(ctx.exception))
+
+    def test_quantizer_edge_layer_protection_and_gameplay_calibration(self):
+        patterns, protected = QMOD.build_ignore_patterns(num_hidden_layers=36, protect_edge_layers=2)
+        self.assertEqual(protected, [0, 1, 34, 35])
+        self.assertTrue(any("layers\\.35\\." in p for p in patterns))
+        self.assertTrue(QMOD._is_protected_tensor_key("model.language_model.layers.1.mlp.down_proj.weight", protected))
+        self.assertFalse(QMOD._is_protected_tensor_key("model.language_model.layers.10.mlp.down_proj.weight", protected))
+
+        texts = QMOD._build_lumine2_gameplay_texts(num_samples=4, max_seq_len=2048)
+        self.assertEqual(len(texts), 4)
+        self.assertTrue(all("<|action_start|>" in t and "<|action_end|>" in t for t in texts))
+        self.assertTrue(any("<|thought_start|>" in t for t in texts))
 
     def test_get_pinned_prebuilt_wheel(self):
         cc = MOD.get_pinned_prebuilt_wheel("causal_conv1d", "cp312", "cu12", "2.8", "TRUE")

@@ -16,8 +16,11 @@ from sash import config
 from sash.kernels import arch_profile as ap
 from sash.kernels.kv_backend import ContigBF16Backend, PagedFP8Backend, make_kv_backend, resolve_kv_cache_dtype
 from sash.kernels.w4a16_marlin import (
+    BF16Linear,
     W4A16MarlinLinear,
+    W8A16Linear,
     detect_weight_quant,
+    embed_lookup,
     unpack_int4_nk_to_bf16,
 )
 
@@ -154,6 +157,37 @@ class W4A16LinearTests(unittest.TestCase):
         g.replay()
         torch.cuda.synchronize()
         torch.testing.assert_close(y_g, lin_ref(x_g), rtol=2e-2, atol=5e-2)
+
+    def test_bf16_protected_layer_and_w8a16_vit_and_embed_lookup(self):
+        # 1. Protected edge layer in BF16 loads seamlessly via W4A16MarlinLinear.from_safetensors / from_cat
+        torch.manual_seed(0)
+        w1 = torch.randn((32, 64), dtype=torch.bfloat16)
+        w2 = torch.randn((32, 64), dtype=torch.bfloat16)
+        sd = {"layer0.gate_proj.weight": w1, "layer0.up_proj.weight": w2}
+        cat_lin = W4A16MarlinLinear.from_cat(sd, ["layer0.gate_proj", "layer0.up_proj"], "cpu")
+        self.assertIsInstance(cat_lin, BF16Linear)
+        single_lin = W4A16MarlinLinear.from_safetensors(sd, "layer0.gate_proj", "cpu")
+        self.assertIsInstance(single_lin, BF16Linear)
+        x = torch.randn((2, 64), dtype=torch.bfloat16)
+        torch.testing.assert_close(cat_lin(x), F.linear(x, torch.cat([w1, w2], dim=0)))
+
+        # 2. W8A16Linear symmetric INT8 ViT parity
+        scale = (w1.float().abs().amax(dim=1, keepdim=True).clamp(min=1e-8) / 127.0)
+        w_q = (w1.float() / scale).round().clamp(-127, 127).to(torch.int8)
+        bias = torch.randn((32,), dtype=torch.bfloat16)
+        vit_sd = {
+            "vit.proj.weight_int8": w_q,
+            "vit.proj.weight_scale": scale.to(torch.bfloat16),
+        }
+        w8_lin = W8A16Linear.from_safetensors(vit_sd, "vit.proj", "cpu", bias=bias)
+        w_dequant = w_q.to(torch.bfloat16) * scale.to(torch.bfloat16)
+        torch.testing.assert_close(w8_lin(x), F.linear(x, w_dequant, bias), rtol=0, atol=0)
+        torch.testing.assert_close(w8_lin(x), F.linear(x, w1, bias), rtol=0.15, atol=0.2)
+
+        # 3. CPU embed_lookup helper
+        emb = torch.randn((16, 8), dtype=torch.bfloat16)
+        ids = torch.tensor([[1, 3, 5]], dtype=torch.long)
+        torch.testing.assert_close(embed_lookup(ids, emb), F.embedding(ids, emb))
 
 
 if __name__ == "__main__":

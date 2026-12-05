@@ -369,16 +369,23 @@ class W4A16MarlinLinear:
         backend: str | None = None,
         row_slice: tuple[int, int] | None = None,
         col_slice: tuple[int, int] | None = None,
-    ) -> "W4A16MarlinLinear":
-        """Load one linear projection from compressed-tensors or GPTQ safetensors keys."""
+    ) -> "W4A16MarlinLinear | BF16Linear":
+        """Load one linear projection from compressed-tensors, GPTQ, or protected BF16 keys."""
         if f"{prefix}.weight_packed" in sd:
             wp = sd[f"{prefix}.weight_packed"]
             ws = sd[f"{prefix}.weight_scale"]
         elif f"{prefix}.qweight" in sd:
             wp = _gptq_qweight_to_nk(sd[f"{prefix}.qweight"])
             ws = sd[f"{prefix}.scales"].t().contiguous()
+        elif f"{prefix}.weight" in sd:
+            w = sd[f"{prefix}.weight"]
+            if row_slice is not None:
+                w = w[row_slice[0] : row_slice[1]]
+            if col_slice is not None:
+                w = w[:, col_slice[0] : col_slice[1]]
+            return BF16Linear(w.contiguous().to(torch.bfloat16).to(device))
         else:
-            raise KeyError(f"Missing W4A16 tensors for prefix {prefix!r}")
+            raise KeyError(f"Missing W4A16 or BF16 tensors for prefix {prefix!r}")
 
         if row_slice is not None:
             r0, r1 = row_slice
@@ -407,8 +414,15 @@ class W4A16MarlinLinear:
         *,
         group_size: int = 128,
         backend: str | None = None,
-    ) -> "W4A16MarlinLinear":
+    ) -> "W4A16MarlinLinear | BF16Linear":
         """Concatenate multiple out_features-aligned projections (e.g. gate+up or q+k+v)."""
+        if all(
+            f"{pref}.weight" in sd and f"{pref}.weight_packed" not in sd and f"{pref}.qweight" not in sd
+            for pref in prefixes
+        ):
+            w_cat = torch.cat([sd[f"{pref}.weight"] for pref in prefixes], dim=0).contiguous()
+            return BF16Linear(w_cat.to(torch.bfloat16).to(device))
+
         wps, wss = [], []
         for pref in prefixes:
             if f"{pref}.weight_packed" in sd:
@@ -418,7 +432,63 @@ class W4A16MarlinLinear:
                 wps.append(_gptq_qweight_to_nk(sd[f"{pref}.qweight"]))
                 wss.append(sd[f"{pref}.scales"].t().contiguous())
             else:
-                raise KeyError(f"Missing W4A16 tensors for prefix {pref!r}")
+                raise KeyError(f"Missing W4A16 or BF16 tensors for prefix {pref!r}")
         wp = torch.cat(wps, dim=0).contiguous().to(device)
         ws = torch.cat(wss, dim=0).to(torch.bfloat16).contiguous().to(device)
         return cls(wp, ws, group_size=group_size, backend=backend)
+
+
+class BF16Linear:
+    """BF16 linear wrapper sharing the W4A16MarlinLinear call interface for protected layers."""
+
+    def __init__(self, weight: torch.Tensor, bias: torch.Tensor | None = None):
+        self.weight = weight
+        self.bias = bias
+        self.out_features, self.in_features = weight.shape
+        self.backend = "bf16"
+
+    def __call__(self, x: torch.Tensor) -> torch.Tensor:
+        return F.linear(x, self.weight, self.bias)
+
+
+class W8A16Linear:
+    """Symmetric per-channel INT8 weight + BF16 activation linear wrapper (e.g. ViT 8-bit)."""
+
+    def __init__(
+        self,
+        weight_int8: torch.Tensor,
+        weight_scale: torch.Tensor,
+        bias: torch.Tensor | None = None,
+    ):
+        self.weight_int8 = weight_int8
+        self.weight_scale = weight_scale
+        self.bias = bias
+        self.out_features, self.in_features = weight_int8.shape
+        self.backend = "w8a16"
+
+    def __call__(self, x: torch.Tensor) -> torch.Tensor:
+        w_bf16 = self.weight_int8.to(x.dtype) * self.weight_scale.to(x.dtype)
+        return F.linear(x, w_bf16, self.bias)
+
+    @classmethod
+    def from_safetensors(
+        cls,
+        sd: dict[str, torch.Tensor],
+        prefix: str,
+        device: str | torch.device,
+        *,
+        bias: torch.Tensor | None = None,
+    ) -> "W8A16Linear":
+        w8 = sd[f"{prefix}.weight_int8"].to(device)
+        ws = sd[f"{prefix}.weight_scale"].to(torch.bfloat16).to(device)
+        if bias is not None:
+            bias = bias.to(torch.bfloat16).to(device)
+        return cls(w8, ws, bias=bias)
+
+
+def embed_lookup(input_ids: torch.Tensor, embed_weight: torch.Tensor) -> torch.Tensor:
+    """Lookup token embeddings on GPU or pinned CPU RAM (returning tensor on input_ids.device)."""
+    if embed_weight.device.type == "cpu" and input_ids.device.type != "cpu":
+        out_cpu = F.embedding(input_ids.to("cpu"), embed_weight)
+        return out_cpu.to(device=input_ids.device)
+    return F.embedding(input_ids, embed_weight)

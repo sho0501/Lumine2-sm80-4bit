@@ -1,17 +1,21 @@
 #!/usr/bin/env python3
-"""Quantize LumineResearch/Lumine2(-EN) to W4A16 (INT4, sym, group_size=128) for SM80+ Marlin.
+"""High-precision / low-VRAM W4A16 quantizer for LumineResearch/Lumine2(-EN).
 
 Designed for Google Colab (L4 24 GB / A100 40-80 GB) or any Linux CUDA host:
   1. Downloads/resolves the source checkpoint (default: LumineResearch/Lumine2-EN).
-  2. Runs calibrated GPTQ (or AWQ) W4A16 quantization via ``llm-compressor``,
-     protecting ViT, multimodal projector, embed_tokens, lm_head, MTP draft head,
-     norms, and GDN small/gate parameters (in_proj_a, in_proj_b, conv1d, A_log, dt_bias)
-     in BF16.
-  3. Preserves any ``mtp.*`` (and missing protected) tensors from the source safetensors
-     into ``model-mtp-bf16.safetensors`` and emits ``quant_config.json``.
-  4. Validates special token IDs, tensor finiteness (no NaN/Inf), Marlin dimension
-     alignment, checkpoint size breakdown, and optional dummy forward inference.
-  5. Optionally copies the result to Google Drive or uploads to Hugging Face Hub.
+  2. Builds game-action-format calibration samples (256-512 samples @ ~2048 tokens)
+     covering Adaptive Thinking (<|thought_start|>...<|thought_end|>) and SASH
+     Action blocks (<|action_start|>dx dy wheel<|action_sep|>...<|action_end|>),
+     sampling from ``LumineResearch/Lumine2-data`` when available and falling back to
+     multi-turn trajectories built with the official game system prompt.
+  3. Runs ``awq``, ``smoothquant-gptq``, or ``gptq`` W4A16 quantization (``group_size=64``
+     or ``128``) via ``llm-compressor``, protecting Vision Encoder, multimodal projector,
+     embed_tokens, lm_head, MTP draft head, norms, GDN small parameters, and optionally
+     the first K + last K Transformer layers in BF16.
+  4. Optionally quantizes ViT linear weights to per-channel W8A16 (INT8) via ``--vit-8bit``
+     for 8-12 GB VRAM GPUs.
+  5. Preserves ``mtp.*`` / protected BF16 tensors, emits ``quant_config.json``, and
+     validates finiteness, Marlin alignment, and special token IDs.
 """
 from __future__ import annotations
 
@@ -20,6 +24,8 @@ import gc
 import json
 import os
 from pathlib import Path
+import random
+import re
 import shutil
 import sys
 from typing import Any
@@ -28,7 +34,7 @@ import torch
 from safetensors import safe_open
 from safetensors.torch import save_file
 
-# Protected layers kept in BF16 for accuracy and Marlin alignment (e.g. N=32 in_proj_a/b).
+# Base protected layers kept in BF16 for accuracy and Marlin alignment (e.g. N=32 in_proj_a/b).
 IGNORE_PATTERNS: list[str] = [
     "lm_head",
     r"re:.*embed_tokens.*",
@@ -74,46 +80,150 @@ _PROTECTED_EXACT_OR_SUBSTR = (
     "A_log",
     "dt_bias",
 )
+_LAYER_IDX_RE = re.compile(r"(?:^|\.)layers\.(\d+)\.")
+
+_VIT_W8_PREFIX_PATTERNS = (
+    re.compile(r"^model\.visual\.blocks\.\d+\.attn\.(?:qkv|proj)\.weight$"),
+    re.compile(r"^model\.visual\.blocks\.\d+\.mlp\.linear_fc[12]\.weight$"),
+    re.compile(r"^model\.visual\.merger\.linear_fc[12]\.weight$"),
+)
 
 
-def _is_protected_tensor_key(key: str) -> bool:
+def compute_protected_edge_layers(num_hidden_layers: int, protect_edge_layers: int) -> list[int]:
+    """Return sorted layer indices to keep in BF16 (first K + last K)."""
+    if protect_edge_layers <= 0 or num_hidden_layers <= 0:
+        return []
+    if protect_edge_layers * 2 >= num_hidden_layers:
+        return list(range(num_hidden_layers))
+    head = list(range(protect_edge_layers))
+    tail = list(range(num_hidden_layers - protect_edge_layers, num_hidden_layers))
+    return sorted(set(head + tail))
+
+
+def build_ignore_patterns(num_hidden_layers: int, protect_edge_layers: int) -> tuple[list[str], list[int]]:
+    """Return (llm-compressor ignore patterns, protected layer indices)."""
+    patterns = list(IGNORE_PATTERNS)
+    protected = compute_protected_edge_layers(num_hidden_layers, protect_edge_layers)
+    for idx in protected:
+        patterns.append(rf"re:^model\.language_model\.layers\.{idx}\..*")
+        patterns.append(rf"re:^model\.layers\.{idx}\..*")
+    return patterns, protected
+
+
+def _is_protected_tensor_key(key: str, protected_layers: tuple[int, ...] | list[int] = ()) -> bool:
     if key.startswith(_PROTECTED_KEY_PREFIXES):
         return True
     if any(tok in key for tok in _PROTECTED_EXACT_OR_SUBSTR):
         return True
     if "norm" in key.lower() and key.endswith((".weight", ".bias")):
         return True
+    if protected_layers:
+        m = _LAYER_IDX_RE.search(key)
+        if m and int(m.group(1)) in protected_layers:
+            return True
     return False
 
 
-def _synthetic_lumine2_texts() -> list[str]:
-    """Synthetic Lumine2 thought + action calibration strings covering special tokens."""
-    samples = [
-        (
-            "<|im_start|>system\nYou are an experienced PC game player.<|im_end|>\n"
-            "<|im_start|>user\nMove forward and inspect the doorway.<|im_end|>\n"
-            "<|im_start|>assistant\n"
-            "<|thought_start|>The corridor ahead is clear. I should hold W and adjust the camera slightly right.<|thought_end|>"
-            "<|action_start|>12 -4 0<|action_sep|>W<|action_sep|>W<|action_sep|>W<|action_sep|>W<|action_sep|>W<|action_sep|>W Space<|action_end|><|im_end|>"
-        ),
-        (
-            "<|im_start|>user\nEnemy spotted on the left, aim and fire.<|im_end|>\n"
-            "<|im_start|>assistant\n"
-            "<|action_start|>-45 8 0<|action_sep|>A<|action_sep|>A LB<|action_sep|>LB<|action_sep|><|action_sep|>D<|action_sep|>D Shift<|action_end|><|im_end|>"
-        ),
-        (
-            "<|im_start|>user\nOpen inventory and select item slot two.<|im_end|>\n"
-            "<|im_start|>assistant\n"
-            "<|thought_start|>Need to open inventory with Tab and press Two.<|thought_end|>"
-            "<|action_start|>0 0 0<|action_sep|>Tab<|action_sep|><|action_sep|>Two<|action_sep|><|action_sep|>Esc<|action_sep|><|action_end|><|im_end|>"
-        ),
-        (
-            "<|im_start|>user\nSprint diagonally and jump over the obstacle.<|im_end|>\n"
-            "<|im_start|>assistant\n"
-            "<|action_start|>6 0 0<|action_sep|>W D Shift<|action_sep|>W D Shift<|action_sep|>W D Shift Space<|action_sep|>W D<|action_sep|>W<|action_sep|><|action_end|><|im_end|>"
-        ),
+def _load_official_system_prompt() -> str:
+    prompt_path = Path(__file__).resolve().parents[1] / "server" / "sash" / "assets" / "default_prompt.txt"
+    if prompt_path.is_file():
+        raw = prompt_path.read_text(encoding="utf-8")
+        return (
+            raw.replace("<thinking_mode>", "Adaptive Thinking")
+            .replace("<instruction>", "Explore the world, follow objectives, and handle combat smoothly.")
+            .strip()
+        )
+    return (
+        "You are an experienced PC game player observing 720p gameplay at 5 Hz and emitting "
+        "6 keyboard/mouse actions per 200ms chunk (30 Hz). Think concisely inside <|thought_start|>...<|thought_end|> "
+        "only when strategic planning is needed, then output <|action_start|>dx dy wheel<|action_sep|>k0...<|action_end|>."
+    )
+
+
+def _build_lumine2_gameplay_texts(num_samples: int, max_seq_len: int, seed: int = 42) -> list[str]:
+    """Generate realistic multi-turn Lumine 2 game trajectories up to ~max_seq_len tokens."""
+    rng = random.Random(seed)
+    sys_prompt = _load_official_system_prompt()
+
+    thoughts = [
+        "The corridor opens into a courtyard with two patrols on the right. I should sprint forward and duck behind cover before aiming.",
+        "The objective marker is 45m northeast up the stairwell. Turn camera right, jump over the railing, and interact with the console.",
+        "Boss windup animation started. Dodge sideways with Shift+A, reset camera center, then counterattack with heavy strike.",
+        "Health is low and inventory slot Two holds a medkit. Open quick menu briefly or trigger Two while strafing.",
+        "Dialogue prompt appeared on screen. Stop movement, center cursor slightly downward, and press E to advance conversation.",
+        "Enemy sniper laser detected from upper catwalk. Strafe diagonally left with W+A+Shift and align vertical aim upward.",
+        "Puzzle runes match the wall mural left-to-right. Step onto the pressure plate and hold F for two ticks.",
+        "Vehicle speed is too high before the hairpin turn. Release W, tap S+D, and adjust steering smoothly.",
     ]
-    return samples * 4  # 16 domain-specific calibration rows
+    user_obs = [
+        "720p frame at t={t:.1f}s: urban street ahead, objective marker {d}m at bearing {b} deg.",
+        "720p frame at t={t:.1f}s: indoor hallway with locked door, interaction prompt [E] visible.",
+        "720p frame at t={t:.1f}s: active combat encounter, stamina 72%, enemy flanking from {side}.",
+        "720p frame at t={t:.1f}s: open terrain traversal, cliff edge nearby, sprint active.",
+        "720p frame at t={t:.1f}s: tactical map / equipment overlay active, cursor near slot {slot}.",
+    ]
+    key_combos = [
+        "W", "W Shift", "W D", "W A", "W D Shift", "W A Shift", "W Space",
+        "LB", "W LB", "RB", "A LB", "D", "S", "E", "F", "R", "Tab",
+        "Two", "Esc", "Control", "", "W Shift Space", "Q", "Three",
+    ]
+    turns_per_sample = max(8, min(28, max_seq_len // 90))
+
+    samples: list[str] = []
+    for s_idx in range(num_samples):
+        parts = [f"<|im_start|>system\n{sys_prompt}<|im_end|>\n"]
+        # First turn includes a realistic vision placeholder span matching Qwen3.5-VL prompts.
+        for turn in range(turns_per_sample):
+            obs = rng.choice(user_obs).format(
+                t=0.2 * turn,
+                d=rng.randint(5, 180),
+                b=rng.randint(-120, 120),
+                side=rng.choice(("left", "right", "rear-left", "upper balcony")),
+                slot=rng.choice(("One", "Two", "Three", "Four")),
+            )
+            vis_prefix = "<|vision_start|><|image_pad|><|vision_end|>" if (turn == 0 or turn % 4 == 0) else ""
+            parts.append(f"<|im_start|>user\n{vis_prefix}{obs}<|im_end|>\n")
+
+            dx = rng.choice((-90, -45, -20, -8, -3, 0, 3, 8, 18, 42, 85))
+            dy = rng.choice((-30, -12, -4, 0, 4, 10, 24))
+            wheel = rng.choice((0, 0, 0, 0, 1, -1))
+            chunks = [rng.choice(key_combos) for _ in range(6)]
+            thought_prefix = (
+                f"<|thought_start|>{rng.choice(thoughts)}<|thought_end|>"
+                if (turn == 0 or (turn + s_idx) % 7 == 0)
+                else ""
+            )
+            action_block = f"<|action_start|>{dx} {dy} {wheel}<|action_sep|>" + "<|action_sep|>".join(chunks) + "<|action_end|>"
+            parts.append(f"<|im_start|>assistant\n{thought_prefix}{action_block}<|im_end|>\n")
+        samples.append("".join(parts))
+    return samples
+
+
+def _extract_row_text(row: dict[str, Any], tokenizer: Any) -> str | None:
+    if "messages" in row and isinstance(row["messages"], list):
+        try:
+            return tokenizer.apply_chat_template(
+                row["messages"], tokenize=False, add_generation_prompt=False
+            )
+        except Exception:
+            return "\n".join(
+                f"{m.get('role', 'user')}: {m.get('content', '')}" for m in row["messages"]
+            )
+    if "conversations" in row and isinstance(row["conversations"], list):
+        return "\n".join(str(x.get("value", "")) for x in row["conversations"])
+    if "text" in row and isinstance(row["text"], str):
+        return row["text"]
+    if "action" in row:
+        thought = str(row.get("thought") or "").strip()
+        action = str(row.get("action") or "").strip()
+        if action:
+            t_blk = f"<|thought_start|>{thought}<|thought_end|>" if thought else ""
+            a_blk = action if "<|action_start|>" in action else f"<|action_start|>{action}<|action_end|>"
+            return (
+                "<|im_start|>user\nObserve frame and decide next action.<|im_end|>\n"
+                f"<|im_start|>assistant\n{t_blk}{a_blk}<|im_end|>"
+            )
+    return None
 
 
 def build_calibration_dataset(
@@ -121,40 +231,56 @@ def build_calibration_dataset(
     dataset_name: str,
     num_samples: int,
     max_seq_len: int,
+    calib_source: str = "auto",
 ):
-    """Build tokenized calibration Dataset combining Lumine2 format and general chat text."""
+    """Build tokenized calibration Dataset tuned for Lumine 2's gameplay distribution."""
     from datasets import Dataset, load_dataset
 
-    texts = _synthetic_lumine2_texts()
-    remaining = max(0, num_samples - len(texts))
-    if remaining > 0 and dataset_name:
-        print(f"[calib] Streaming {remaining} samples from {dataset_name} ...", flush=True)
+    texts: list[str] = []
+
+    if calib_source in ("auto", "lumine2-data"):
+        lumine_ds = "LumineResearch/Lumine2-data"
+        print(f"[calib] Trying Lumine 2 gameplay dataset ({lumine_ds}) ...", flush=True)
         try:
-            ds_stream = load_dataset(dataset_name, split="train_sft", streaming=True)
-        except Exception:
-            ds_stream = load_dataset(dataset_name, split="train", streaming=True)
+            ds_stream = load_dataset(lumine_ds, split="train", streaming=True)
+            for row in ds_stream:
+                txt = _extract_row_text(row, tokenizer)
+                if txt and txt.strip():
+                    texts.append(txt)
+                    if len(texts) >= num_samples:
+                        break
+        except Exception as exc:
+            print(
+                f"[calib] Skipping {lumine_ds} ({exc}); generating Lumine 2 trajectory samples instead.",
+                flush=True,
+            )
 
-        for row in ds_stream:
-            text = None
-            if "messages" in row and isinstance(row["messages"], list):
-                try:
-                    text = tokenizer.apply_chat_template(
-                        row["messages"], tokenize=False, add_generation_prompt=False
-                    )
-                except Exception:
-                    text = "\n".join(
-                        f"{m.get('role', 'user')}: {m.get('content', '')}"
-                        for m in row["messages"]
-                    )
-            elif "text" in row and isinstance(row["text"], str):
-                text = row["text"]
-            elif "conversations" in row and isinstance(row["conversations"], list):
-                text = "\n".join(str(x.get("value", "")) for x in row["conversations"])
+    if calib_source == "chat" and dataset_name and len(texts) < num_samples:
+        synth_count = min(64, max(16, num_samples // 4))
+        texts.extend(_build_lumine2_gameplay_texts(synth_count, max_seq_len=max_seq_len))
+        print(f"[calib] Streaming {num_samples - len(texts)} chat samples from {dataset_name} ...", flush=True)
+        try:
+            try:
+                ds_stream = load_dataset(dataset_name, split="train_sft", streaming=True)
+            except Exception:
+                ds_stream = load_dataset(dataset_name, split="train", streaming=True)
+            for row in ds_stream:
+                txt = _extract_row_text(row, tokenizer)
+                if txt and txt.strip():
+                    texts.append(txt)
+                    if len(texts) >= num_samples:
+                        break
+        except Exception as exc:
+            print(f"[calib] Chat dataset fallback ({exc})", flush=True)
 
-            if text and text.strip():
-                texts.append(text)
-                if len(texts) >= num_samples:
-                    break
+    if len(texts) < num_samples:
+        remaining = num_samples - len(texts)
+        print(
+            f"[calib] Generating {remaining} Lumine 2 gameplay-action calibration trajectories "
+            f"(target seq_len~{max_seq_len}) ...",
+            flush=True,
+        )
+        texts.extend(_build_lumine2_gameplay_texts(remaining, max_seq_len=max_seq_len))
 
     texts = texts[:num_samples]
     print(f"[calib] Tokenizing {len(texts)} calibration samples (max_seq_len={max_seq_len}) ...", flush=True)
@@ -169,16 +295,22 @@ def build_calibration_dataset(
         )
         for t in texts
     ]
-    return Dataset.from_list(
-        [
-            {
-                "input_ids": item["input_ids"],
-                "attention_mask": item["attention_mask"],
-            }
-            for item in tokenized
-            if len(item["input_ids"]) >= 8
-        ]
-    )
+    rows = [
+        {
+            "input_ids": item["input_ids"],
+            "attention_mask": item["attention_mask"],
+        }
+        for item in tokenized
+        if len(item["input_ids"]) >= 8
+    ]
+    if rows:
+        lengths = [len(r["input_ids"]) for r in rows]
+        print(
+            f"[calib] Tokenized {len(rows)} samples: min={min(lengths)}, "
+            f"mean={sum(lengths) // len(lengths)}, max={max(lengths)} tokens",
+            flush=True,
+        )
+    return Dataset.from_list(rows)
 
 
 def _resolve_source_dir(model_id: str, revision: str | None, local_files_only: bool) -> Path:
@@ -196,10 +328,11 @@ def _resolve_source_dir(model_id: str, revision: str | None, local_files_only: b
     return Path(local_dir).resolve()
 
 
-def _build_llmcompressor_recipe(method: str, group_size: int):
-    """Build GPTQ or AWQ W4A16 (INT4, symmetric, group_size) modifier."""
+def _build_llmcompressor_recipe(method: str, group_size: int, ignore_patterns: list[str]):
+    """Build AWQ, SmoothQuant+GPTQ, or GPTQ W4A16 (INT4, symmetric, group_size) recipe."""
     try:
         from compressed_tensors.quantization import QuantizationArgs, QuantizationScheme
+
         config_groups = {
             "group_0": QuantizationScheme(
                 targets=["Linear"],
@@ -225,19 +358,32 @@ def _build_llmcompressor_recipe(method: str, group_size: int):
 
         return GPTQModifier(
             targets="Linear",
-            ignore=IGNORE_PATTERNS,
+            ignore=ignore_patterns,
             dampening_frac=0.01,
             **scheme_kwargs,
         )
+    if method == "smoothquant-gptq":
+        from llmcompressor.modifiers.quantization import GPTQModifier
+        from llmcompressor.modifiers.smoothquant import SmoothQuantModifier
+
+        return [
+            SmoothQuantModifier(smoothing_strength=0.5, ignore=ignore_patterns),
+            GPTQModifier(
+                targets="Linear",
+                ignore=ignore_patterns,
+                dampening_frac=0.01,
+                **scheme_kwargs,
+            ),
+        ]
     if method == "awq":
         from llmcompressor.modifiers.awq import AWQModifier
 
         return AWQModifier(
             targets="Linear",
-            ignore=IGNORE_PATTERNS,
+            ignore=ignore_patterns,
             **scheme_kwargs,
         )
-    raise ValueError(f"Unsupported quantization method: {method!r} (use 'gptq' or 'awq')")
+    raise ValueError(f"Unsupported quantization method: {method!r} (use 'awq', 'smoothquant-gptq', or 'gptq')")
 
 
 def _list_safetensors(directory: Path) -> list[Path]:
@@ -262,6 +408,40 @@ def _merge_config_json(source_dir: Path, output_dir: Path) -> bool:
     return bool(src_cfg.get("tie_word_embeddings", False))
 
 
+def _is_vit_w8_target(key: str) -> bool:
+    return any(pat.match(key) for pat in _VIT_W8_PREFIX_PATTERNS)
+
+
+def quantize_vit_to_w8a16(output_dir: Path) -> int:
+    """Post-quantize ViT block & merger linear weights in output shards to symmetric W8A16 INT8."""
+    output_dir = Path(output_dir)
+    converted = 0
+    for shard in _list_safetensors(output_dir):
+        tensors: dict[str, torch.Tensor] = {}
+        shard_changed = False
+        with safe_open(str(shard), framework="pt", device="cpu") as f:
+            keys = list(f.keys())
+            for k in keys:
+                t = f.get_tensor(k)
+                if _is_vit_w8_target(k):
+                    prefix = k[: -len(".weight")]
+                    w_f = t.float()
+                    scale = (w_f.abs().amax(dim=1, keepdim=True).clamp(min=1e-8) / 127.0)
+                    w_q = (w_f / scale).round().clamp(-127, 127).to(torch.int8).contiguous()
+                    tensors[f"{prefix}.weight_int8"] = w_q
+                    tensors[f"{prefix}.weight_scale"] = scale.to(torch.bfloat16).contiguous()
+                    converted += 1
+                    shard_changed = True
+                else:
+                    tensors[k] = t
+        if shard_changed:
+            save_file(tensors, str(shard))
+        del tensors
+        gc.collect()
+    print(f"[vit-8bit] Converted {converted} ViT linear weights to symmetric W8A16 (INT8).", flush=True)
+    return converted
+
+
 def preserve_extra_tensors_and_write_quant_config(
     source_dir: Path,
     output_dir: Path,
@@ -269,8 +449,12 @@ def preserve_extra_tensors_and_write_quant_config(
     source_model_id: str,
     method: str,
     group_size: int,
+    preset: str = "standard",
+    calib_source: str = "auto",
+    protected_layers: list[int] | tuple[int, ...] = (),
+    vit_8bit: bool = False,
 ) -> dict[str, Any]:
-    """Preserve mtp.* and any missing protected BF16 tensors, update index, write quant_config.json."""
+    """Preserve mtp.* and protected BF16 tensors, optionally quantize ViT INT8, write quant_config.json."""
     source_dir = Path(source_dir)
     output_dir = Path(output_dir)
 
@@ -294,7 +478,7 @@ def preserve_extra_tensors_and_write_quant_config(
 
     missing_protected: list[str] = [
         k for k in sorted(src_key_to_shard)
-        if k not in out_key_to_shard and _is_protected_tensor_key(k)
+        if k not in out_key_to_shard and _is_protected_tensor_key(k, protected_layers)
     ]
 
     if missing_protected:
@@ -323,7 +507,8 @@ def preserve_extra_tensors_and_write_quant_config(
         if extra_path.exists():
             extra_path.unlink()
 
-    # Rebuild / update model.safetensors.index.json whenever multiple shards exist or index exists.
+    vit_w8_count = quantize_vit_to_w8a16(output_dir) if vit_8bit else 0
+
     all_out_shards = _list_safetensors(output_dir)
     index_path = output_dir / "model.safetensors.index.json"
     if len(all_out_shards) > 1 or index_path.exists():
@@ -345,8 +530,8 @@ def preserve_extra_tensors_and_write_quant_config(
     lm_head_present = "lm_head.weight" in src_key_to_shard
     lm_head_tied = bool(tie_cfg or not lm_head_present)
 
-    # Scan final output shards to build quant_config.json metadata and size breakdown.
     w4a16_bytes = 0
+    vit_w8_bytes = 0
     bf16_bytes = 0
     quantized_modules: set[str] = set()
     for shard in all_out_shards:
@@ -354,7 +539,11 @@ def preserve_extra_tensors_and_write_quant_config(
             for k in f.keys():
                 t = f.get_tensor(k)
                 nbytes = t.numel() * t.element_size()
-                if k.endswith(".weight_packed"):
+                if k.endswith(".weight_int8"):
+                    vit_w8_bytes += nbytes
+                elif k.startswith(("model.visual.", "visual.")) and k.endswith(".weight_scale"):
+                    vit_w8_bytes += nbytes
+                elif k.endswith(".weight_packed"):
                     quantized_modules.add(k[: -len(".weight_packed")])
                     w4a16_bytes += nbytes
                 elif k.endswith(".qweight"):
@@ -372,10 +561,12 @@ def preserve_extra_tensors_and_write_quant_config(
                 else:
                     bf16_bytes += nbytes
 
-    total_bytes = w4a16_bytes + bf16_bytes
+    total_bytes = w4a16_bytes + vit_w8_bytes + bf16_bytes
     quant_config = {
         "quant_method": "w4a16_marlin",
+        "preset": preset,
         "calibration_method": method,
+        "calibration_source": calib_source,
         "format": "compressed_tensors_pack_quantized",
         "bits": 4,
         "group_size": group_size,
@@ -383,11 +574,14 @@ def preserve_extra_tensors_and_write_quant_config(
         "zero_point": 8,
         "pack_axis": "k",
         "activation_dtype": "bfloat16",
+        "vit_quant": "w8a16" if vit_w8_count > 0 else "bf16",
+        "vit_w8a16_modules_count": vit_w8_count,
+        "protected_layers": list(protected_layers),
         "source_model": source_model_id,
         "lm_head_tied": lm_head_tied,
         "preserved_extra_tensors": len(missing_protected),
         "protected_prefixes": [
-            "model.visual.",
+            "model.visual." + (" (W8A16 linears)" if vit_w8_count > 0 else ""),
             "mtp.",
             "model.language_model.embed_tokens",
             "lm_head",
@@ -402,6 +596,7 @@ def preserve_extra_tensors_and_write_quant_config(
         "quantized_modules": sorted(quantized_modules),
         "size_gb_breakdown": {
             "w4a16_gb": round(w4a16_bytes / (1024 ** 3), 4),
+            "vit_w8a16_gb": round(vit_w8_bytes / (1024 ** 3), 4),
             "bf16_protected_gb": round(bf16_bytes / (1024 ** 3), 4),
             "total_gb": round(total_bytes / (1024 ** 3), 4),
         },
@@ -419,8 +614,9 @@ def verify_checkpoint(
     group_size: int = 128,
     check_tokenizer: bool = True,
     require_mtp: bool = True,
+    protected_layers: tuple[int, ...] | list[int] = (),
 ) -> dict[str, Any]:
-    """Verify tensor finiteness, Marlin alignment, protected BF16 layers, and special tokens."""
+    """Verify tensor finiteness, Marlin alignment, protected layers, and special tokens."""
     output_dir = Path(output_dir)
     qcfg_path = output_dir / "quant_config.json"
     cfg_path = output_dir / "config.json"
@@ -437,6 +633,7 @@ def verify_checkpoint(
     all_keys: set[str] = set()
     packed_shapes: dict[str, tuple[int, ...]] = {}
     scale_shapes: dict[str, tuple[int, ...]] = {}
+    w8_shapes: dict[str, tuple[int, ...]] = {}
     non_finite: list[str] = []
     unexpected_quantized: list[str] = []
 
@@ -450,8 +647,11 @@ def verify_checkpoint(
                 if k.endswith(".weight_packed"):
                     mod = k[: -len(".weight_packed")]
                     packed_shapes[mod] = tuple(t.shape)
-                    if _is_protected_tensor_key(k):
+                    if _is_protected_tensor_key(k, protected_layers):
                         unexpected_quantized.append(k)
+                elif k.endswith(".weight_int8"):
+                    mod = k[: -len(".weight_int8")]
+                    w8_shapes[mod] = tuple(t.shape)
                 elif k.endswith(".weight_scale"):
                     mod = k[: -len(".weight_scale")]
                     scale_shapes[mod] = tuple(t.shape)
@@ -477,6 +677,12 @@ def verify_checkpoint(
                 f"Marlin group alignment error for {mod}: K={in_features} not divisible by {group_size}"
             )
 
+    for mod, wshape in w8_shapes.items():
+        if mod not in scale_shapes:
+            raise RuntimeError(f"Missing .weight_scale for W8A16 module {mod}")
+        if tuple(scale_shapes[mod]) != (wshape[0], 1):
+            raise RuntimeError(f"W8A16 scale shape mismatch for {mod}: {scale_shapes[mod]} vs ({wshape[0]}, 1)")
+
     if require_mtp and not any(k.startswith("mtp.") for k in all_keys):
         raise RuntimeError("Missing mtp.* draft head weights in output checkpoint")
 
@@ -501,6 +707,8 @@ def verify_checkpoint(
     report = {
         "total_tensors": len(all_keys),
         "quantized_modules": len(packed_shapes),
+        "vit_w8a16_modules": len(w8_shapes),
+        "protected_layers": list(protected_layers),
         "has_mtp": any(k.startswith("mtp.") for k in all_keys),
         "has_visual": any(k.startswith("model.visual.") for k in all_keys),
         "special_tokens": token_check,
@@ -548,10 +756,29 @@ def run_dummy_inference(output_dir: Path) -> None:
     torch.cuda.empty_cache()
 
 
+def resolve_effective_settings(args: argparse.Namespace) -> argparse.Namespace:
+    if args.preset == "high-precision":
+        if args.method == "auto":
+            args.method = "awq"
+        if args.group_size is None:
+            args.group_size = 64
+        if args.protect_edge_layers is None:
+            args.protect_edge_layers = 2
+    else:
+        if args.method == "auto":
+            args.method = "gptq"
+        if args.group_size is None:
+            args.group_size = 128
+        if args.protect_edge_layers is None:
+            args.protect_edge_layers = 0
+    return args
+
+
 def quantize_model(args: argparse.Namespace) -> None:
     from llmcompressor import oneshot
     from transformers import AutoModelForImageTextToText, AutoProcessor
 
+    args = resolve_effective_settings(args)
     source_dir = _resolve_source_dir(args.model_id, args.revision, args.local_files_only)
     output_dir = Path(args.output_dir).resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -566,18 +793,23 @@ def quantize_model(args: argparse.Namespace) -> None:
         device_map="cpu",
         local_files_only=True,
     )
+    lm_cfg = getattr(model.config, "text_config", model.config)
+    num_layers = int(getattr(lm_cfg, "num_hidden_layers", 36))
+    ignore_patterns, protected_layers = build_ignore_patterns(num_layers, args.protect_edge_layers)
 
     calib_ds = build_calibration_dataset(
         tokenizer=tokenizer,
         dataset_name=args.calibration_dataset,
         num_samples=args.num_samples,
         max_seq_len=args.max_seq_len,
+        calib_source=args.calib_source,
     )
 
-    recipe = _build_llmcompressor_recipe(args.method, args.group_size)
+    recipe = _build_llmcompressor_recipe(args.method, args.group_size, ignore_patterns)
     print(
-        f"[quantize] Running llm-compressor oneshot ({args.method}, W4A16 sym, "
-        f"group_size={args.group_size}, samples={len(calib_ds)}) ...",
+        f"[quantize] Running llm-compressor oneshot (preset={args.preset}, method={args.method}, "
+        f"W4A16 sym, group_size={args.group_size}, protect_edge_layers={protected_layers}, "
+        f"vit_8bit={args.vit_8bit}, samples={len(calib_ds)}) ...",
         flush=True,
     )
     oneshot(
@@ -597,19 +829,30 @@ def quantize_model(args: argparse.Namespace) -> None:
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
 
+    # Run HF dummy inference before custom ViT INT8 weight packing if not skipped
+    if not args.skip_dummy_infer:
+        run_dummy_inference(output_dir)
+
     qcfg = preserve_extra_tensors_and_write_quant_config(
         source_dir,
         output_dir,
         source_model_id=args.model_id,
         method=args.method,
         group_size=args.group_size,
+        preset=args.preset,
+        calib_source=args.calib_source,
+        protected_layers=protected_layers,
+        vit_8bit=args.vit_8bit,
     )
     print(f"[quant_config] {json.dumps(qcfg['size_gb_breakdown'])}", flush=True)
 
-    verify_checkpoint(output_dir, group_size=args.group_size, check_tokenizer=True, require_mtp=True)
-
-    if not args.skip_dummy_infer:
-        run_dummy_inference(output_dir)
+    verify_checkpoint(
+        output_dir,
+        group_size=args.group_size,
+        check_tokenizer=True,
+        require_mtp=True,
+        protected_layers=protected_layers,
+    )
 
     if args.drive_dir:
         drive_dst = Path(args.drive_dir)
@@ -647,14 +890,36 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default="/content/lumine2-en-w4a16",
         help="Output directory for quantized safetensors + quant_config.json",
     )
-    parser.add_argument("--method", choices=("gptq", "awq"), default="gptq")
-    parser.add_argument("--group-size", type=int, default=128)
-    parser.add_argument("--num-samples", type=int, default=128)
-    parser.add_argument("--max-seq-len", type=int, default=1024)
+    parser.add_argument(
+        "--preset",
+        choices=("high-precision", "standard"),
+        default="high-precision",
+        help="high-precision -> awq + gs=64 + protect first/last 2 layers; standard -> gptq + gs=128 + 0 edge layers",
+    )
+    parser.add_argument(
+        "--method",
+        choices=("auto", "awq", "smoothquant-gptq", "gptq"),
+        default="auto",
+    )
+    parser.add_argument("--group-size", type=int, choices=(64, 128), default=None)
+    parser.add_argument("--protect-edge-layers", type=int, default=None, help="First K and last K layers kept in BF16")
+    parser.add_argument(
+        "--vit-8bit",
+        action="store_true",
+        help="Quantize ViT linear weights to W8A16 (INT8) to save ~50% ViT VRAM on 8-12 GB GPUs",
+    )
+    parser.add_argument("--num-samples", type=int, default=256)
+    parser.add_argument("--max-seq-len", type=int, default=2048)
+    parser.add_argument(
+        "--calib-source",
+        choices=("auto", "lumine2-data", "synthetic", "chat"),
+        default="auto",
+        help="Calibration source prioritizing Lumine 2 thought/action sequences",
+    )
     parser.add_argument(
         "--calibration-dataset",
         default="HuggingFaceH4/ultrachat_200k",
-        help="Streaming HF dataset for calibration (pass '' to use synthetic prompts only)",
+        help="Optional chat fallback dataset when --calib-source chat is used",
     )
     parser.add_argument("--drive-dir", default=None, help="Optional Google Drive destination path")
     parser.add_argument("--hf-repo", default=None, help="Optional HF Hub repo ID for upload")

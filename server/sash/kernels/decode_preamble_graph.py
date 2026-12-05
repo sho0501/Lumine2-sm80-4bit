@@ -287,10 +287,11 @@ def install(ex, capture: bool = True):
     is_rank1 = tp_ctx is not None and tp_ctx.rank == 1
 
     def _run_main_and_constrain(d1, d2):
+        from sash.kernels.w4a16_marlin import embed_lookup
         ex.tok[:, 1:2].copy_(ex.spec_d0)
         ex.tok[:, 2:3].copy_(d1)
         ex.tok[:, 3:4].copy_(d2)
-        x = F.embedding(ex.tok, ex.w.embed)
+        x = embed_lookup(ex.tok, ex.w.embed)
         hidden = decode_trunk_forward(x, ex.w, ex, ex.cos, ex.sin)
         logits = _target_head(hidden, ex)
         ex.hidden.copy_(hidden)

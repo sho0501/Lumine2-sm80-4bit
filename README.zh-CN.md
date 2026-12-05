@@ -29,13 +29,13 @@
 1. **架构配置扩展（`server/sash/kernels/arch_profile.py`）**
    - 新增 `sm80`、`sm86`、`sm89` 架构配置，统一使用 FlashAttention-2（`fa2`），并在非 SM90/SM120 架构下安全关闭专属 FP8 融合内核标记（`fused_fp8_decode`、`vit_fp8_opt`、`unified_decode_graph`）。
    - 新增 `KV_CACHE_DTYPE=auto`（SM80/SM86/SM89 默认 `bf16`，SM90/SM120 默认 `fp8`）；在不支持硬件 FP8 的 SM80/SM86 上请求 `fp8` 时自动回退至 `bf16`。
-2. **4-bit W4A16 推理支持（`server/sash/kernels/w4a16_marlin.py` 与 `server/sash/engine.py`）**
-   - 自动识别检查点中的 `quant_config.json`（`WEIGHT_QUANT=auto`），通过 `W4A16MarlinLinear`（支持 `marlin` CUDA 扩展、内置 `triton` 内核及 `torch` 参考实现）替换 LLM 主干线性层。
-   - 为保证精度，以下模块保留 **BF16**：Vision Encoder（`model.visual.*`）、`embed_tokens`、`lm_head`、MTP 草稿头（`mtp.*`）、LayerNorm/RMSNorm 及 GDN 微小参数层（`in_proj_a`、`in_proj_b`、`conv1d`、`A_log`、`dt_bias`），完整检查点体积约 8.4 GB。
-   - 新增 `DISABLE_CUDA_GRAPH=1` Eager 调试模式，并为 `DeviceActionGrammar` 与 MTP 草稿头补齐 BF16 路径。
+2. **4-bit W4A16 推理与低显存优化（`server/sash/kernels/w4a16_marlin.py` 与 `server/sash/engine.py`）**
+   - 自动识别检查点中的 `quant_config.json`（`WEIGHT_QUANT=auto`），通过 `W4A16MarlinLinear`（支持 `marlin` CUDA 扩展、内置 `triton` 内核及 `torch` 参考实现）加载并运行 LLM 主干线性层，同时支持首尾层 BF16 混合精度保留。
+   - 为保证精度，以下模块受保护保留 **BF16**（可选 `--vit-8bit` 将 ViT 线性层转为 W8A16 INT8）：Vision Encoder（`model.visual.*`）、`embed_tokens`、`lm_head`、MTP 草稿头（`mtp.*`）、LayerNorm/RMSNorm 及 GDN 微小参数层（`in_proj_a`、`in_proj_b`、`conv1d`、`A_log`、`dt_bias`）。
+   - 新增 `EMBED_TOKENS_CPU=1`（将 `embed_tokens` 置于锁页 CPU 内存、仅传回查表向量，零精度损失节省约 1.5–2 GB 显存）、`DISABLE_CUDA_GRAPH=1` Eager 调试模式，以及 `DeviceActionGrammar` 与 MTP 草稿头的 BF16 路径。
 3. **CUDA 12.x / Python 3.12 极速部署（`colab/install_sm80_deps.py`）**
    - 将 `server/pyproject.toml` 放宽至 `requires-python = ">=3.11"` 并提供 [`server/requirements-sm80.txt`](server/requirements-sm80.txt)。
-   - 通过 `uv venv --python 3.12` 创建隔离虚拟环境（`/content/Lumine2/server/.venv`），配合 constraints 严格锁定的 PyTorch（`2.8.0+cu128`），直接下载官方预编译的 `cp312` `.whl`（`causal-conv1d` 与 `flash-attn`）跳过耗时源码编译，并支持 Google Drive 本地 `.whl` 缓存（`/content/drive/MyDrive/lumine2/wheels`）。
+   - 通过 `uv venv --python 3.12` 创建隔离虚拟环境（`/content/Lumine2/server/.venv`），使用 constraints 严格锁定 `torch==2.8.0+cu128` 并固定 `triton==3.7.0`（满足 `flash-linear-attention`），快速安装官方预编译 `cp312` `.whl`（`causal-conv1d` 与 `flash-attn`）；内置 SM80+ GPU 预检（防止 Colab T4/SM75 回退）、依赖安装后重新校验真实 `.venv` 与 Google Drive 缓存匹配（`/content/drive/MyDrive/lumine2/wheels`）。
 
 ---
 
@@ -63,14 +63,14 @@ hf download sho0501/Lumine2-EN-W4A16 --local-dir ~/models/Lumine2-EN-W4A16
 # 使用 uv 在 server/.venv 中创建 Python 3.12 环境并快速安装依赖
 python colab/install_sm80_deps.py --server-dir server --venv-dir server/.venv --python-version 3.12 --wheel-cache-dir ""
 
-# 启动服务（12-24 GB 显存显卡建议设置 MAX_LEN=32768 或 65536）
+# 启动服务（8-12 GB 显存可加上 EMBED_TOKENS_CPU=1 MAX_LEN=32768 节省约 1.5-2 GB 显存）
 cd server
 MODEL_PATH=~/models/Lumine2-EN-W4A16 MAX_LEN=32768 bash start.sh --port 8000 --idle-reset-secs 3600
 ```
 
-### 方式 C：从基础模型重新量化为 4-bit（Colab）
+### 方式 C：从基础模型重新执行高精度 4-bit 量化（Colab）
 
-如需自行将 `LumineResearch/Lumine2-EN` 或 `LumineResearch/Lumine2` 量化为 W4A16 检查点，请使用 [`colab/quantize_lumine2_w4a16.ipynb`](colab/quantize_lumine2_w4a16.ipynb)（对应脚本 [`colab/quantize_lumine2_w4a16.py`](colab/quantize_lumine2_w4a16.py)）。
+如需自行将 `LumineResearch/Lumine2-EN` 或 `LumineResearch/Lumine2` 量化为高精度 W4A16 检查点（支持 AWQ / SmoothQuant+GPTQ、`group_size=64`、首尾层 BF16 保护、游戏操作格式校准及可选 `--vit-8bit`），请运行 [`colab/quantize_lumine2_w4a16.ipynb`](colab/quantize_lumine2_w4a16.ipynb)（对应脚本 [`colab/quantize_lumine2_w4a16.py`](colab/quantize_lumine2_w4a16.py)）。
 
 ---
 
@@ -81,6 +81,7 @@ MODEL_PATH=~/models/Lumine2-EN-W4A16 MAX_LEN=32768 bash start.sh --port 8000 --i
 | `WEIGHT_QUANT` | `auto` | `auto`（检测到 `quant_config.json` 时启用 `w4a16`，否则 `fp8`）、`fp8` 或 `w4a16` |
 | `W4A16_BACKEND` | `auto` | `auto`（优先 Marlin CUDA 扩展，其次 Triton）、`marlin`、`triton` 或 `torch` |
 | `KV_CACHE_DTYPE` | `auto` | `auto`（SM90/SM120 默认 `fp8`，SM80/SM86/SM89 默认 `bf16`）、`fp8`（SM80/SM86 回退 `bf16`）或 `bf16` |
+| `EMBED_TOKENS_CPU` | `0` | 设为 `1` 可将 `embed_tokens` 留在锁页 CPU 内存，节省约 1.5–2 GB 显存（自动启用 Eager 模式） |
 | `DISABLE_CUDA_GRAPH` | `0` | 设为 `1` 可关闭 ViT/解码/MTP 的 CUDA Graph 捕获，用于 Eager 数值验证 |
 | `MAX_LEN` | `131072` | KV Cache 容量（token 数）；12–24 GB 显存建议设为 `32768` 或 `65536` |
 

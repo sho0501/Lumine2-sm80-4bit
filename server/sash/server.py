@@ -2382,6 +2382,7 @@ async def health():
             "arch_name": getattr(getattr(_executor, "arch", None), "arch_name", "unknown"),
             "weight_quant": getattr(_ex_w, "weight_quant", "fp8"),
             "cuda_graph_disabled": bool(getattr(_executor, "disable_cuda_graph", False)),
+            "embed_tokens_cpu": bool(getattr(_ex_w, "embed", None) is not None and _ex_w.embed.device.type == "cpu"),
             "tp_size": int(getattr(_executor, "tp_size", 1)),
             "tp_rank": int(getattr(_executor, "tp_rank", 0)),
             "tp2_nv12_p2p": bool(getattr(_executor, "tp_ctx", None) is not None),
@@ -2561,6 +2562,10 @@ def main():
         "arch_name": getattr(getattr(_executor, "arch", None), "arch_name", "unknown"),
         "weight_quant": getattr(getattr(_executor, "w", None), "weight_quant", "fp8"),
         "cuda_graph_disabled": bool(getattr(_executor, "disable_cuda_graph", False)),
+        "embed_tokens_cpu": bool(
+            getattr(getattr(_executor, "w", None), "embed", None) is not None
+            and _executor.w.embed.device.type == "cpu"
+        ),
         "tp_size": int(getattr(_executor, "tp_size", 1)),
         "tp_rank": int(getattr(_executor, "tp_rank", 0)),
         "tp2_nv12_p2p": bool(getattr(_executor, "tp_ctx", None) is not None),

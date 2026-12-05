@@ -60,8 +60,11 @@ from sash.kernels.tp2_p2p import (
 )
 from sash.kernels.vit_fp8 import vit_blocks_forward_fp8
 from sash.kernels.w4a16_marlin import (
+    BF16Linear,
     W4A16MarlinLinear,
+    W8A16Linear,
     detect_weight_quant,
+    embed_lookup,
     load_quant_config,
 )
 
@@ -459,8 +462,20 @@ def _load_reasoning_draft_head(w, src_fp8, src_s, tp_rank: int = 0, tp_size: int
     print(f"[reasoning draft head] shortlist K={len(ids)} "
           f"({w.reason_draft_lm_fp8.numel()/1e6:.1f} MB vs {src_fp8.numel()/1e6:.0f} MB full)")
 
+def _load_embed_weight(sd, key):
+    w_cpu = sd[key].to(DTYPE)
+    if config.get_bool("EMBED_TOKENS_CPU"):
+        if torch.cuda.is_available():
+            try:
+                w_cpu = w_cpu.pin_memory()
+            except Exception:
+                pass
+        return w_cpu.contiguous()
+    return w_cpu.to(DEVICE)
+
+
 def _load_weights_w4a16(path, sd):
-    """Load pre-quantized W4A16 trunk + BF16 protected layers (ViT, embed/lm_head, MTP, GDN gates)."""
+    """Load pre-quantized W4A16 trunk + BF16/W8A16 protected layers (ViT, embed/lm_head, MTP, GDN gates)."""
     qcfg = load_quant_config(path)
     group_size = int(qcfg.get("group_size", 128))
     def t(key): return sd[key].to(DTYPE).to(DEVICE)
@@ -470,9 +485,9 @@ def _load_weights_w4a16(path, sd):
     w.quant_config = qcfg
     w.tp_rank = 0
     w.tp_size = 1
-    w.embed = t("model.language_model.embed_tokens.weight")
+    w.embed = _load_embed_weight(sd, "model.language_model.embed_tokens.weight")
     w.norm = t("model.language_model.norm.weight")
-    w.lm_bf16 = t("lm_head.weight") if "lm_head.weight" in sd else w.embed
+    w.lm_bf16 = t("lm_head.weight") if "lm_head.weight" in sd else t("model.language_model.embed_tokens.weight")
     _load_draft_head(w, tp_rank=0, tp_size=1)
 
     w.layers = []
@@ -551,25 +566,36 @@ def _load_weights_w4a16(path, sd):
         w.vit.patch_w = sd[vp + "patch_embed.proj.weight"].to(DTYPE).to(DEVICE).flatten(1)
         w.vit.patch_b = sd[vp + "patch_embed.proj.bias"].to(DTYPE).to(DEVICE)
         w.vit.pos_emb = sd[vp + "pos_embed.weight"].to(DTYPE).to(DEVICE)
+        def _vit_lin(prefix, bias=None):
+            if f"{prefix}.weight_int8" in sd:
+                return W8A16Linear.from_safetensors(sd, prefix, DEVICE, bias=bias)
+            return BF16Linear(t(f"{prefix}.weight"), bias=bias)
+
         w.vit.blocks = []
         for i in range(w.vit.depth):
             bp = vp + f"blocks.{i}."; vb = W()
             vb.n1w = t(bp + "norm1.weight"); vb.n1b = t(bp + "norm1.bias")
             vb.n2w = t(bp + "norm2.weight"); vb.n2b = t(bp + "norm2.bias")
-            vb.qkv_bf16 = t(bp + "attn.qkv.weight"); vb.qkv_b = t(bp + "attn.qkv.bias")
-            vb.proj_bf16 = t(bp + "attn.proj.weight"); vb.proj_b = t(bp + "attn.proj.bias")
-            vb.fc1_bf16 = t(bp + "mlp.linear_fc1.weight"); vb.fc1_b = t(bp + "mlp.linear_fc1.bias")
-            vb.fc2_bf16 = t(bp + "mlp.linear_fc2.weight"); vb.fc2_b = t(bp + "mlp.linear_fc2.bias")
+            vb.qkv_b = t(bp + "attn.qkv.bias")
+            vb.qkv_lin = _vit_lin(bp + "attn.qkv", bias=None)
+            vb.proj_lin = _vit_lin(bp + "attn.proj", bias=t(bp + "attn.proj.bias"))
+            vb.fc1_lin = _vit_lin(bp + "mlp.linear_fc1", bias=t(bp + "mlp.linear_fc1.bias"))
+            vb.fc2_lin = _vit_lin(bp + "mlp.linear_fc2", bias=t(bp + "mlp.linear_fc2.bias"))
             w.vit.blocks.append(vb)
         mp2 = vp + "merger."
         w.vit.mn_w = t(mp2 + "norm.weight"); w.vit.mn_b = t(mp2 + "norm.bias")
-        w.vit.mfc1_bf16 = t(mp2 + "linear_fc1.weight"); w.vit.mfc1_b = t(mp2 + "linear_fc1.bias")
-        w.vit.mfc2_bf16 = t(mp2 + "linear_fc2.weight"); w.vit.mfc2_b = t(mp2 + "linear_fc2.bias")
+        w.vit.mfc1_lin = _vit_lin(mp2 + "linear_fc1", bias=t(mp2 + "linear_fc1.bias"))
+        w.vit.mfc2_lin = _vit_lin(mp2 + "linear_fc2", bias=t(mp2 + "linear_fc2.bias"))
     else:
         w.vit = None
 
     backend_used = w.layers[0].gateup_w4.backend if w.layers else "none"
-    print(f"[load_weights] W4A16 checkpoint loaded (group_size={group_size}, backend={backend_used})", flush=True)
+    vit_q = w.vit.blocks[0].qkv_lin.backend if (w.vit and w.vit.blocks) else "none"
+    print(
+        f"[load_weights] W4A16 checkpoint loaded (group_size={group_size}, backend={backend_used}, "
+        f"vit={vit_q}, embed_dev={w.embed.device.type})",
+        flush=True,
+    )
     del sd; gc.collect()
     return w
 
@@ -606,7 +632,7 @@ def load_weights(path, tp_rank: int | None = None, tp_size: int | None = None):
     w.weight_quant = "fp8"
     w.tp_rank = tp_rank
     w.tp_size = tp_size
-    w.embed  = t("model.language_model.embed_tokens.weight")
+    w.embed  = _load_embed_weight(sd, "model.language_model.embed_tokens.weight")
     w.norm   = t("model.language_model.norm.weight")
     lm_key   = "lm_head.weight" if "lm_head.weight" in sd else "model.language_model.embed_tokens.weight"
     lm_fp8_full, lm_s_full = fp8_quant_w(sd[lm_key].to(DTYPE).to(DEVICE))
@@ -1019,7 +1045,7 @@ def _populate_mtp_prefill_chunk(ex, e_tail, x_tail, rc_tail, rs_tail, max_tokens
 
 def _prefill(input_ids, ex, req, pixel_values=None, grid_thw=None):
     T = input_ids.shape[1]
-    x = F.embedding(input_ids, ex.w.embed)
+    x = embed_lookup(input_ids, ex.w.embed)
     vis_override = getattr(ex, "_next_prefill_vision_embeds", None)
     skip_lm_head = bool(getattr(ex, "_next_prefill_skip_lm_head", False))
     p2p_vis_rows = int(getattr(ex, "_next_prefill_p2p_vis_rows", 0))
@@ -1401,7 +1427,7 @@ def _draft_sample(draft_logits, w):
 
 def _mtp_fc(hidden, cur_id, ex):
     w = ex.w
-    embed = F.embedding(cur_id, w.embed)
+    embed = embed_lookup(cur_id, w.embed)
     cat = torch.cat([gemma_rms_norm(embed,  w.mtp.pre_fc_norm_e),
                      gemma_rms_norm(hidden, w.mtp.pre_fc_norm_h)], dim=-1)
     if getattr(w, "weight_quant", "fp8") == "w4a16":
@@ -1533,13 +1559,13 @@ def _vit_block(x, vb, cos, sin, vit_w):
 def _vit_block_bf16(x, vb, cos, sin, vit_w):
     N = x.shape[0]
     h = F.layer_norm(x, [vit_w.hidden], vb.n1w, vb.n1b, eps=1e-6)
-    qkv_raw = F.linear(h, vb.qkv_bf16)
+    qkv_raw = vb.qkv_lin(h)
     q, k, v = fused_vit_qkv_bias_rope(qkv_raw, vb.qkv_b, cos, sin, vit_w.heads)
     attn = flash_attn_func(q.unsqueeze(0), k.unsqueeze(0), v.unsqueeze(0))
-    x = x + F.linear(attn.reshape(N, -1), vb.proj_bf16, vb.proj_b)
+    x = x + vb.proj_lin(attn.reshape(N, -1))
     h2 = F.layer_norm(x, [vit_w.hidden], vb.n2w, vb.n2b, eps=1e-6)
-    fc1 = F.gelu(F.linear(h2, vb.fc1_bf16, vb.fc1_b), approximate='tanh')
-    x = x + F.linear(fc1, vb.fc2_bf16, vb.fc2_b)
+    fc1 = F.gelu(vb.fc1_lin(h2), approximate='tanh')
+    x = x + vb.fc2_lin(fc1)
     return x
 
 
@@ -1561,15 +1587,15 @@ def _vit_forward_eager(pixel_values, grid_thw, vit_w):
         xi  = xi.reshape(T, H * W, vit_w.hidden) + pos.unsqueeze(0)
         xi  = xi.reshape(n, vit_w.hidden)
 
-        cos, sin = _vit_rope(H, W, vit_w)
+        cos, sin = _vit_pos_rope = _vit_rope(H, W, vit_w)
         cos = cos.repeat(T, 1); sin = sin.repeat(T, 1)
         if is_bf16_vit:
             for vb in vit_w.blocks:
                 xi = _vit_block_bf16(xi, vb, cos, sin, vit_w)
             xi = F.layer_norm(xi, [vit_w.hidden], vit_w.mn_w, vit_w.mn_b)
             xi = xi.view(T * (H // M) * (W // M), M * M * vit_w.hidden)
-            xi = F.gelu(F.linear(xi, vit_w.mfc1_bf16, vit_w.mfc1_b), approximate='tanh')
-            xi = F.linear(xi, vit_w.mfc2_bf16, vit_w.mfc2_b)
+            xi = F.gelu(vit_w.mfc1_lin(xi), approximate='tanh')
+            xi = vit_w.mfc2_lin(xi)
         else:
             if (
                 get_arch_profile(xi.device).vit_fp8_opt
@@ -1774,6 +1800,13 @@ class GraphExecutor:
         self.graph       = None
         self.capturing   = False
         self.disable_cuda_graph = config.get_bool("DISABLE_CUDA_GRAPH")
+        if w.embed.device.type == "cpu" and not self.disable_cuda_graph:
+            print(
+                "[engine] EMBED_TOKENS_CPU=1 active -> forcing DISABLE_CUDA_GRAPH=1 "
+                "(CPU embedding lookup runs in eager mode)",
+                flush=True,
+            )
+            self.disable_cuda_graph = True
         self._close_ids  = None                  # lazily built by close_turn_ids()
         self._step_kv_rows  = 0                  # KV rows the last decode step kept
         self.tail_unbacked  = False              # last reply's final token lacks a row
@@ -2095,7 +2128,7 @@ class GraphExecutor:
         for _ in range(3):
             self.cos.copy_(self.rope_cos[pos:pos+T])
             self.sin.copy_(self.rope_sin[pos:pos+T])
-            x = F.embedding(self.tok, w.embed)
+            x = embed_lookup(self.tok, w.embed)
             hidden = decode_trunk_forward(x, w, self, self.cos, self.sin)
             self.kv_seq += T   # external increment — not captured in graph
             _target_head(hidden, self)
@@ -2142,7 +2175,7 @@ class GraphExecutor:
         g1 = torch.cuda.CUDAGraph()
         self.capturing = True
         with torch.cuda.graph(g1):
-            x = F.embedding(self.tok, w.embed)
+            x = embed_lookup(self.tok, w.embed)
             hidden = decode_trunk_forward(x, w, self, self.cos, self.sin)
             out = _target_head(hidden, self)   # [1, T, VOCAB] (or half shard on rank 1)
         self.capturing = False

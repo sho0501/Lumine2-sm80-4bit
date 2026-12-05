@@ -252,6 +252,43 @@ def arch_env_for_capability(cap: tuple[int, int]) -> dict[str, str]:
     }
 
 
+def validate_gpu_capability(cap: tuple[int, int] | None, gpu_name: str | None = None) -> None:
+    """Fail fast with an actionable message on pre-Ampere GPUs such as Colab T4 (SM75)."""
+    if cap is None:
+        return
+    major, minor = int(cap[0]), int(cap[1])
+    if (major, minor) < (8, 0):
+        raise RuntimeError(
+            f"Unsupported GPU {gpu_name or 'unknown'} (SM{major}{minor}). "
+            "Lumine 2 SM80+ requires NVIDIA Ampere/Ada or newer (SM80+, e.g. L4 or A100). "
+            "On Google Colab, please switch Runtime -> Change runtime type to L4 or A100."
+        )
+
+
+def probe_host_gpu_nvidia_smi() -> tuple[tuple[int, int] | None, str | None]:
+    """Read (compute_cap, gpu_name) from nvidia-smi before installing Python packages."""
+    smi = shutil.which("nvidia-smi")
+    if not smi:
+        return None, None
+    try:
+        out = subprocess.check_output(
+            [smi, "--query-gpu=name,compute_cap", "--format=csv,noheader"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        ).strip()
+        if not out:
+            return None, None
+        first = out.splitlines()[0]
+        parts = [p.strip() for p in first.rsplit(",", 1)]
+        if len(parts) != 2 or "." not in parts[1]:
+            return None, parts[0] if parts else None
+        gpu_name = parts[0]
+        maj_s, min_s = parts[1].split(".", 1)
+        return (int(maj_s), int(min_s)), gpu_name
+    except Exception:
+        return None, None
+
+
 def compute_safe_max_jobs(
     cpu_count: int,
     total_ram_gb: float | None,
@@ -791,6 +828,17 @@ def main(argv: list[str] | None = None) -> int:
         help="PyTorch CUDA wheel index tag (default: cu128).",
     )
     parser.add_argument(
+        "--triton-version",
+        type=str,
+        default="3.7.0",
+        help="Pinned Triton version for flash-linear-attention gluon ops (default: 3.7.0; '' to skip).",
+    )
+    parser.add_argument(
+        "--allow-non-sm80",
+        action="store_true",
+        help="Skip the pre-install SM80+ GPU check (for debugging only).",
+    )
+    parser.add_argument(
         "--pin-torch",
         action="store_true",
         help="Force installing --torch-version even if another torch version is already present.",
@@ -816,6 +864,12 @@ def main(argv: list[str] | None = None) -> int:
     cache_root = Path(args.wheel_cache_dir) if args.wheel_cache_dir else None
 
     os.environ["PYTHONUNBUFFERED"] = "1"
+    if not args.allow_non_sm80:
+        host_cap, host_gpu = probe_host_gpu_nvidia_smi()
+        if host_cap is not None:
+            _log(f"[gpu-check] Detected {host_gpu} (SM{host_cap[0]}{host_cap[1]})")
+            validate_gpu_capability(host_cap, host_gpu)
+
     ensure_uv()
 
     python_bin: Path | None = None
@@ -852,6 +906,10 @@ def main(argv: list[str] | None = None) -> int:
         _log("[step 3/6] Installing requirements-sm80.txt with uv (torch constraints enforced) ...")
         uv_pip_install([*constraint_args, "-r", str(req_file)], python_bin=python_bin)
 
+    if args.triton_version:
+        _log(f"[triton] Installing pinned triton=={args.triton_version} (--no-deps) ...")
+        uv_pip_install(["--no-deps", f"triton=={args.triton_version}"], python_bin=python_bin)
+
     _log("[re-probe] Inspecting actual .venv torch/CUDA/ABI after dependency installation ...")
     post_env_info = probe_environment(python_bin)
     _log(
@@ -860,6 +918,8 @@ def main(argv: list[str] | None = None) -> int:
         f"gpu={post_env_info.get('gpu_name')}"
     )
     verify_torch_match(env_info, post_env_info)
+    if not args.allow_non_sm80 and post_env_info.get("gpu_cap") is not None:
+        validate_gpu_capability(tuple(post_env_info["gpu_cap"]), post_env_info.get("gpu_name"))
 
     _log("[step 4/6] Installing causal-conv1d and flash-attn (cache -> pinned wheel -> fallback) ...")
     install_cuda_package(
@@ -893,9 +953,11 @@ def main(argv: list[str] | None = None) -> int:
             target_py,
             "-c",
             (
-                "import sys, torch, causal_conv1d, flash_attn, sash; "
+                "import sys, torch, triton, triton.experimental.gluon.language.extra, "
+                "causal_conv1d, flash_attn, fla, sash; "
                 "print('PYTHON:', sys.version.split()[0], '| TORCH:', torch.__version__, "
-                "'| FLASH_ATTN:', flash_attn.__version__, '| CAUSAL_CONV1D:', causal_conv1d.__version__)"
+                "'| TRITON:', triton.__version__, '| FLASH_ATTN:', flash_attn.__version__, "
+                "'| CAUSAL_CONV1D:', causal_conv1d.__version__, '| FLA:', fla.__version__)"
             ),
         ]
     )
