@@ -554,6 +554,12 @@ MODEL_PATH=/path/to/local/model MAX_LEN=131072 bash start.sh --port 8000
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">将 embed_<wbr>tokens 保留在锁页 CPU 内存中，仅将查表得到的词向量传回 GPU。auto 在总显存小于 10 GB（如 8 GB GPU）时自动启用 CPU 卸载，在 &gt;= 10 GB 显存 GPU（RTX 4070 /<wbr> L4 /<wbr> A100）上保留在 GPU 并启用 CUDA 图；1/<wbr>0 可强制开启或关闭（CPU 卸载会自动禁用 CUDA 图）。 <em>（高级）</em></td>
     </tr>
     <tr>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">VIT_<wbr>WEIGHT_<wbr>DTYPE</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">auto</code> | <code style="white-space: normal; overflow-wrap: anywhere;">bf16</code> | <code style="white-space: normal; overflow-wrap: anywhere;">w8a16</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">auto</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">加载 8-bit ViT 检查点时视觉线性层的权重格式：auto 在 &gt;= 14 GB 显存 GPU 上自动解压为 BF16（cuBLAS）并在 &lt;= 12 GB GPU 上保留 INT8 W8A16；bf16 或 w8a16 可强制指定。 <em>（高级）</em></td>
+    </tr>
+    <tr>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">SM90_<wbr>FA3_<wbr>KV</code></td>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">bool</td>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">1</code></td>

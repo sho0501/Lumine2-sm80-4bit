@@ -3,7 +3,9 @@ import json
 from pathlib import Path
 import sys
 import tempfile
+import types
 import unittest
+from unittest import mock
 import warnings
 
 if __package__ in (None, ""):
@@ -22,7 +24,9 @@ from sash.kernels.w4a16_marlin import (
     _select_w4a16_triton_config,
     detect_weight_quant,
     embed_lookup,
+    marlin_permute_scales,
     resolve_embed_tokens_cpu,
+    resolve_vit_weight_dtype,
     unpack_int4_nk_to_bf16,
 )
 
@@ -235,6 +239,74 @@ class W4A16LinearTests(unittest.TestCase):
 
         with self.assertRaises(ValueError):
             resolve_embed_tokens_cpu("invalid", total_vram_bytes=24 * 1024**3)
+
+    def test_resolve_vit_weight_dtype_auto_and_overrides(self):
+        env = {}
+        config.apply_defaults(env)
+        self.assertEqual(env["VIT_WEIGHT_DTYPE"], "auto")
+
+        self.assertEqual(resolve_vit_weight_dtype(total_vram_bytes=8 * 1024**3, environ=env), "w8a16")
+        self.assertEqual(resolve_vit_weight_dtype(total_vram_bytes=12 * 1024**3, environ=env), "w8a16")
+        self.assertEqual(resolve_vit_weight_dtype(total_vram_bytes=24 * 1024**3, environ=env), "bf16")
+        self.assertEqual(resolve_vit_weight_dtype(total_vram_bytes=40 * 1024**3, environ=env), "bf16")
+
+        self.assertEqual(
+            resolve_vit_weight_dtype(total_vram_bytes=8 * 1024**3, environ={"VIT_WEIGHT_DTYPE": "bf16"}),
+            "bf16",
+        )
+        self.assertEqual(
+            resolve_vit_weight_dtype(total_vram_bytes=24 * 1024**3, environ={"VIT_WEIGHT_DTYPE": "w8a16"}),
+            "w8a16",
+        )
+
+    def test_marlin_permute_scales_and_mocked_sgl_kernel_dispatch(self):
+        # 1. marlin_permute_scales preserves multiset and shape for group_size < K and group_size == K
+        s_grouped = torch.arange(2 * 128, dtype=torch.bfloat16).reshape(2, 128)
+        p_grouped = marlin_permute_scales(s_grouped, size_k=256, size_n=128, group_size=128)
+        self.assertEqual(tuple(p_grouped.shape), (2, 128))
+        self.assertTrue(torch.equal(p_grouped.sort().values.flatten(), s_grouped.sort().values.flatten()))
+
+        s_single = torch.arange(64, dtype=torch.bfloat16).reshape(1, 64)
+        p_single = marlin_permute_scales(s_single, size_k=128, size_n=64, group_size=128)
+        self.assertEqual(tuple(p_single.shape), (1, 64))
+        self.assertTrue(torch.equal(p_single.sort().values.flatten(), s_single.sort().values.flatten()))
+
+        # 2. Mocked sgl_kernel dispatch path (repack, permute_scales, gptq_marlin_gemm kwargs, raw tensor release)
+        gemm_calls = []
+        fake_uint4b8 = types.SimpleNamespace(id=6)
+        fake_sgl = types.SimpleNamespace(
+            scalar_type=types.SimpleNamespace(scalar_types=types.SimpleNamespace(uint4b8=fake_uint4b8)),
+            gptq_marlin_repack=lambda qweight, perm, k, n, bits: torch.zeros((k // 16, n // 4), dtype=torch.int32),
+            gptq_marlin_gemm=lambda **kw: (gemm_calls.append(kw), torch.ones((kw["size_m"], kw["size_n"]), dtype=torch.bfloat16))[1],
+        )
+        n, k, gs = 64, 256, 128
+        wp = _pack_sym_int4_nk(torch.randint(-8, 8, (n, k), dtype=torch.int32))
+        ws = torch.ones((n, k // gs), dtype=torch.bfloat16) * 0.05
+
+        with mock.patch("sash.kernels.w4a16_marlin._probe_external_marlin", return_value=("sgl_kernel", fake_sgl)), \
+             mock.patch.object(torch.Tensor, "is_cuda", new_callable=mock.PropertyMock, return_value=True):
+            lin = W4A16MarlinLinear(wp, ws, group_size=gs, backend="auto")
+            self.assertEqual(lin.backend, "marlin")
+            self.assertEqual(lin._marlin_kind, "sgl_kernel")
+            self.assertIsNone(lin.w_packed)
+            self.assertIsNone(lin.w_scale)
+            x = torch.randn((2, 3, k), dtype=torch.bfloat16)
+            out = lin(x)
+            self.assertEqual(tuple(out.shape), (2, 3, n))
+            self.assertEqual(len(gemm_calls), 1)
+            self.assertEqual(gemm_calls[0]["b_q_type"], fake_uint4b8)
+            self.assertEqual(gemm_calls[0]["size_m"], 6)
+            self.assertEqual(gemm_calls[0]["size_n"], n)
+            self.assertEqual(gemm_calls[0]["size_k"], k)
+            self.assertTrue(gemm_calls[0]["is_k_full"])
+
+            # Non-Marlin-aligned shape (out_features=96 not divisible by 64) falls back cleanly on auto
+            wp_odd = _pack_sym_int4_nk(torch.randint(-8, 8, (96, k), dtype=torch.int32))
+            ws_odd = torch.ones((96, k // gs), dtype=torch.bfloat16) * 0.05
+            lin_fallback = W4A16MarlinLinear(wp_odd, ws_odd, group_size=gs, backend="auto")
+            self.assertIn(lin_fallback.backend, ("triton", "torch"))
+            with self.assertRaises(ValueError):
+                W4A16MarlinLinear(wp_odd, ws_odd, group_size=gs, backend="marlin")
 
 
 if __name__ == "__main__":

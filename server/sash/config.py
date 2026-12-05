@@ -188,6 +188,11 @@ SETTINGS: tuple[Setting, ...] = (
        "将 embed_tokens 保留在锁页 CPU 内存中，仅将查表得到的词向量传回 GPU。"
        "auto 在总显存小于 10 GB（如 8 GB GPU）时自动启用 CPU 卸载，在 >= 10 GB 显存 GPU（RTX 4070 / L4 / A100）上保留在 GPU 并启用 CUDA 图；1/0 可强制开启或关闭（CPU 卸载会自动禁用 CUDA 图）。",
        advanced=True, choices=("auto", "0", "1", "false", "true", "off", "on", "no", "yes")),
+    _s("VIT_WEIGHT_DTYPE", "str", "auto", HARDWARE,
+       "ViT linear weights when loading 8-bit ViT checkpoints: auto unpacks to BF16 (cuBLAS) on >= 14 GB GPUs "
+       "and keeps INT8 W8A16 on <= 12 GB GPUs; bf16 or w8a16 forces the mode.",
+       "加载 8-bit ViT 检查点时视觉线性层的权重格式：auto 在 >= 14 GB 显存 GPU 上自动解压为 BF16（cuBLAS）并在 <= 12 GB GPU 上保留 INT8 W8A16；bf16 或 w8a16 可强制指定。",
+       advanced=True, choices=("auto", "bf16", "w8a16")),
     _s("ATTENTION_BACKEND", "str", None, HARDWARE,
        "Prefill attention: fa3 (Hopper) or fa2. Default: fa3 on SM90, fa2 elsewhere.",
        "预填充注意力后端，可选 fa3（Hopper）或 fa2。默认在 SM90 上使用 fa3，在其他 GPU 上使用 fa2。"),

@@ -68,6 +68,7 @@ from sash.kernels.w4a16_marlin import (
     embed_lookup,
     load_quant_config,
     resolve_embed_tokens_cpu,
+    resolve_vit_weight_dtype,
 )
 
 MODEL_PATH = config.get_str("MODEL_PATH") or ""
@@ -610,8 +611,16 @@ def _load_weights_w4a16(path, sd):
         w.vit.patch_w = sd[vp + "patch_embed.proj.weight"].to(DTYPE).to(DEVICE).flatten(1)
         w.vit.patch_b = sd[vp + "patch_embed.proj.bias"].to(DTYPE).to(DEVICE)
         w.vit.pos_emb = sd[vp + "pos_embed.weight"].to(DTYPE).to(DEVICE)
+        vit_dtype = resolve_vit_weight_dtype()
         def _vit_lin(prefix, bias=None):
             if f"{prefix}.weight_int8" in sd:
+                if vit_dtype == "bf16":
+                    w_bf16 = dequantize_int8_weight(
+                        sd[f"{prefix}.weight_int8"].to(DEVICE),
+                        sd[f"{prefix}.weight_scale"].to(DTYPE).to(DEVICE),
+                        dtype=DTYPE,
+                    ).contiguous()
+                    return BF16Linear(w_bf16, bias=bias)
                 return W8A16Linear.from_safetensors(sd, prefix, DEVICE, bias=bias)
             return BF16Linear(t(f"{prefix}.weight"), bias=bias)
 
@@ -1097,6 +1106,8 @@ def _prefill(input_ids, ex, req, pixel_values=None, grid_thw=None):
     ex._next_prefill_skip_lm_head = False
     ex._next_prefill_p2p_vis_rows = 0
     tp_ctx = getattr(ex, "tp_ctx", None)
+    if hasattr(ex, "_vit_ran"):
+        ex._vit_ran = False
     if p2p_vis_rows > 0 and tp_ctx is not None and tp_ctx.rank == 1:
         vis = torch.empty((p2p_vis_rows, HIDDEN), dtype=DTYPE, device=DEVICE)
         tp_ctx.bcast_bf16_(vis)
@@ -1110,7 +1121,12 @@ def _prefill(input_ids, ex, req, pixel_values=None, grid_thw=None):
         pos_ids = compute_prefill_position_ids(input_ids, grid_thw, req.rope_pos)
         use_mrope = True
     elif pixel_values is not None and ex.w.vit is not None:
+        if hasattr(ex, "_vit_ev0"):
+            ex._vit_ev0.record()
         vis = vit_forward(pixel_values, grid_thw, ex.w.vit)   # [N_vis, HIDDEN]
+        if hasattr(ex, "_vit_ev1"):
+            ex._vit_ev1.record()
+            ex._vit_ran = True
         if p2p_vis_rows > 0 and tp_ctx is not None and tp_ctx.rank == 0:
             tp_ctx.bcast_bf16_(vis)
         cpu_grid = getattr(grid_thw, "_cpu_grid", None)
@@ -1871,6 +1887,9 @@ class GraphExecutor:
                 self.setup_graph()
         from sash.diagnostics.phase_decode_timing import make_event_pool
         self._phase_timing_pool = make_event_pool()
+        self._vit_ev0 = torch.cuda.Event(enable_timing=True)
+        self._vit_ev1 = torch.cuda.Event(enable_timing=True)
+        self._vit_ran = False
 
     def set_action_only(self, enabled):
         if type(enabled) is not bool:

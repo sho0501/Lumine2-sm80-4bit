@@ -554,6 +554,12 @@ KV cache precision, attention backends and architecture-specific kernel switches
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">Keep embed_<wbr>tokens in pinned CPU RAM and transfer only looked-up rows to GPU. auto offloads when total GPU VRAM &lt; 10 GB (e.g. 8 GB GPUs) and keeps embed_<wbr>tokens on GPU with CUDA graphs enabled on &gt;= 10 GB GPUs (RTX 4070 /<wbr> L4 /<wbr> A100); 1/<wbr>0 forces on/<wbr>off (CPU offload implies DISABLE_<wbr>CUDA_<wbr>GRAPH=1). <em>(advanced)</em></td>
     </tr>
     <tr>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">VIT_<wbr>WEIGHT_<wbr>DTYPE</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">auto</code> | <code style="white-space: normal; overflow-wrap: anywhere;">bf16</code> | <code style="white-space: normal; overflow-wrap: anywhere;">w8a16</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">auto</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">ViT linear weights when loading 8-bit ViT checkpoints: auto unpacks to BF16 (cuBLAS) on &gt;= 14 GB GPUs and keeps INT8 W8A16 on &lt;= 12 GB GPUs; bf16 or w8a16 forces the mode. <em>(advanced)</em></td>
+    </tr>
+    <tr>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">SM90_<wbr>FA3_<wbr>KV</code></td>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">bool</td>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">1</code></td>

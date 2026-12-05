@@ -1174,6 +1174,12 @@ def _prefill_and_decode(
     prefill_ms    = e1.elapsed_time(e2)
     decode_ms     = e2.elapsed_time(e3)
     close_ms      = e3.elapsed_time(e4)
+    vit_ms = (
+        _executor._vit_ev0.elapsed_time(_executor._vit_ev1)
+        if getattr(_executor, "_vit_ran", False) and hasattr(_executor, "_vit_ev0")
+        else 0.0
+    )
+    llm_prefill_ms = max(0.0, prefill_ms - vit_ms)
 
     if tokens and tokens[-1] in STOP_IDS:
         finish_reason = "stop"
@@ -1203,10 +1209,12 @@ def _prefill_and_decode(
     net_mtp   = (mtp_after - mtp_before) - (sum(_state.turn_mtp_counts) - sum_mtp_before)
 
     timing = dict(
-        preprocess_ms = round(preprocess_ms, 1),
-        prefill_ms    = round(prefill_ms,  1),
-        decode_ms     = round(decode_ms,   1),
-        close_ms      = round(close_ms,    1),
+        preprocess_ms  = round(preprocess_ms, 1),
+        vit_ms         = round(vit_ms,        1),
+        llm_prefill_ms = round(llm_prefill_ms, 1),
+        prefill_ms     = round(prefill_ms,    1),
+        decode_ms      = round(decode_ms,     1),
+        close_ms       = round(close_ms,      1),
         gpu_wall_ms   = round(gpu_wall_ms, 2),
         n_prefill_tok = n_prefill_tok,
         n_image_tok   = n_image_tok,
@@ -2272,6 +2280,8 @@ async def chat_completions(request: Request):
                         "parse_ms":       extras_local["parse_ms"],
                         "prepare_ms":     extras_local["prepare_ms"],
                         "preprocess_ms":  extras_local["preprocess_ms"],
+                        "vit_ms":         extras_local.get("vit_ms", 0.0),
+                        "llm_prefill_ms": extras_local.get("llm_prefill_ms", extras_local["prefill_ms"]),
                         "prefill_ms":     extras_local["prefill_ms"],
                         "decode_ms":      extras_local["decode_ms"],
                         "close_ms":       extras_local["close_ms"],
@@ -2369,6 +2379,23 @@ async def chat_completions(request: Request):
         },
         "_latency_ms": round(total_ms, 1),
         "_gpu_wall_ms": extras.get("gpu_wall_ms", 0.0),
+        "_timing": {
+            "image_predecode_ms": round(image_predecode_ms, 1),
+            "preprocess_ms": extras.get("preprocess_ms", 0.0),
+            "vit_ms": extras.get("vit_ms", 0.0),
+            "llm_prefill_ms": extras.get("llm_prefill_ms", extras.get("prefill_ms", 0.0)),
+            "prefill_ms": extras.get("prefill_ms", 0.0),
+            "decode_ms": extras.get("decode_ms", 0.0),
+            "close_ms": extras.get("close_ms", 0.0),
+            "gpu_wall_ms": extras.get("gpu_wall_ms", 0.0),
+            "n_prefill_tok": extras.get("n_prefill_tok", 0),
+            "n_image_tok": extras.get("n_image_tok", 0),
+            "n_generated": extras.get("n_generated", 0),
+            "n_steps": extras.get("n_steps", 0),
+            "decode_steps": extras.get("decode_steps", 0),
+            "accept_rate": extras.get("accept_rate", 0.0),
+            "started_thinking": extras.get("started_thinking", False),
+        },
     }
     if action_only and extras.get("decoder_policy") is not None:
         response_body["decoder_policy"] = extras["decoder_policy"]
@@ -2489,7 +2516,18 @@ async def health():
             "grammar_sparse_head": bool(getattr(getattr(_executor, "action_grammar", None), "sparse_head", False)),
             "mtp_action_grammar": bool(getattr(_executor, "mtp_action_grammar", False)),
             "arch_name": getattr(getattr(_executor, "arch", None), "arch_name", "unknown"),
+            "attention_backend": getattr(engine, "ATTENTION_BACKEND", None),
             "weight_quant": getattr(_ex_w, "weight_quant", "fp8"),
+            "w4a16_backend": (
+                _ex_w.layers[0].gateup_w4.backend
+                if (getattr(_ex_w, "weight_quant", None) == "w4a16" and getattr(_ex_w, "layers", None))
+                else None
+            ),
+            "vit_weight_dtype": (
+                _ex_w.vit.blocks[0].qkv_lin.backend
+                if (getattr(_ex_w, "vit", None) is not None and getattr(_ex_w.vit, "blocks", None))
+                else None
+            ),
             "cuda_graph_disabled": bool(getattr(_executor, "disable_cuda_graph", False)),
             "embed_tokens_cpu": bool(getattr(_ex_w, "embed", None) is not None and _ex_w.embed.device.type == "cpu"),
             "tp_size": int(getattr(_executor, "tp_size", 1)),

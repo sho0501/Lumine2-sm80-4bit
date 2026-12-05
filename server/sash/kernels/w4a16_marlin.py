@@ -76,7 +76,17 @@ def load_quant_config(model_path: str | Path) -> dict:
 
 @lru_cache(maxsize=1)
 def _probe_external_marlin():
-    """Return (kind, ops_module) if an external BF16 Marlin CUDA op is installed."""
+    """Return (kind, ops_module) if a native BF16 Marlin CUDA kernel package is installed."""
+    try:
+        import sgl_kernel  # type: ignore
+        if (
+            hasattr(sgl_kernel, "gptq_marlin_gemm")
+            and hasattr(sgl_kernel, "gptq_marlin_repack")
+            and hasattr(sgl_kernel, "scalar_type")
+        ):
+            return ("sgl_kernel", sgl_kernel)
+    except Exception:
+        pass
     try:
         from vllm import _custom_ops as vllm_ops  # type: ignore
         if hasattr(vllm_ops, "gptq_marlin_gemm") and hasattr(vllm_ops, "gptq_marlin_repack"):
@@ -285,6 +295,27 @@ def _gptq_qweight_to_nk(qweight_kn: torch.Tensor) -> torch.Tensor:
     return w_packed.contiguous()
 
 
+def _get_marlin_scale_perms() -> tuple[list[int], list[int]]:
+    scale_perm = [i + 8 * j for i in range(8) for j in range(8)]
+    scale_perm_single = [2 * i + j for i in range(4) for j in (0, 1, 8, 9, 16, 17, 24, 25)]
+    return scale_perm, scale_perm_single
+
+
+def marlin_permute_scales(
+    s: torch.Tensor,
+    size_k: int,
+    size_n: int,
+    group_size: int,
+) -> torch.Tensor:
+    """Permute [K//group_size, N] BF16 scales into the layout expected by Marlin GEMM."""
+    scale_perm, scale_perm_single = _get_marlin_scale_perms()
+    if group_size < size_k and group_size != -1:
+        s = s.reshape((-1, len(scale_perm)))[:, scale_perm]
+    else:
+        s = s.reshape((-1, len(scale_perm_single)))[:, scale_perm_single]
+    return s.reshape((-1, size_n)).contiguous()
+
+
 class W4A16MarlinLinear:
     """Linear projection backed by symmetric INT4 weights + BF16 scales (group_size=128)."""
 
@@ -305,9 +336,27 @@ class W4A16MarlinLinear:
         self.zero_point = int(zero_point)
         self.w_packed = w_packed.contiguous()
         self.w_scale = w_scale.to(torch.bfloat16).contiguous()
-        self.backend = resolve_w4a16_backend(backend, is_cuda=self.w_packed.is_cuda)
 
+        req_backend = config.get_str("W4A16_BACKEND") if backend is None else str(backend)
+        resolved = resolve_w4a16_backend(req_backend, is_cuda=self.w_packed.is_cuda)
+        marlin_shape_ok = (
+            self.out_features % 64 == 0
+            and self.in_features % 128 == 0
+            and self.group_size in (32, 64, 128)
+        )
+        if resolved == "marlin" and not marlin_shape_ok:
+            if req_backend == "auto":
+                resolved = "triton" if _HAS_TRITON else "torch"
+            else:
+                raise ValueError(
+                    f"Marlin backend requires out_features%64==0, in_features%128==0, "
+                    f"group_size in (32,64,128); got ({self.out_features}, {self.in_features}, gs={self.group_size})"
+                )
+        self.backend = resolved
+
+        self._marlin_kind: str | None = None
         self._marlin_ops = None
+        self._marlin_qtype = None
         self._marlin_w = None
         self._marlin_s = None
         self._marlin_zp = None
@@ -319,9 +368,10 @@ class W4A16MarlinLinear:
             self._init_marlin_state()
 
     def _init_marlin_state(self) -> None:
-        _, ops = _probe_external_marlin()
+        kind, ops = _probe_external_marlin()
         if ops is None:
             raise RuntimeError("Marlin CUDA ops unavailable")
+        self._marlin_kind = kind
         dev = self.w_packed.device
         qweight_gptq = _nk_to_gptq_qweight(self.w_packed)
         perm = torch.empty(0, dtype=torch.int32, device=dev)
@@ -334,37 +384,65 @@ class W4A16MarlinLinear:
                 scales_kn, self.in_features, self.out_features, self.group_size
             )
         else:
-            self._marlin_s = scales_kn
+            self._marlin_s = marlin_permute_scales(
+                scales_kn, self.in_features, self.out_features, self.group_size
+            )
         self._marlin_zp = torch.empty(0, dtype=torch.int32, device=dev)
         self._marlin_g_idx = torch.empty(0, dtype=torch.int32, device=dev)
         self._marlin_sort_idx = torch.empty(0, dtype=torch.int32, device=dev)
         self._marlin_ws = torch.zeros(
-            max(1, (self.out_features // 64) * 16), dtype=torch.int32, device=dev
+            max((self.out_features // 64) * 16, 4096), dtype=torch.int32, device=dev
         )
+        if kind == "sgl_kernel":
+            self._marlin_qtype = ops.scalar_type.scalar_types.uint4b8
         self._marlin_ops = ops
+        # Release raw packed weights after repacking so Marlin does not double VRAM usage.
+        self.w_packed = None
+        self.w_scale = None
 
     def __call__(self, x: torch.Tensor) -> torch.Tensor:
         if self.backend == "marlin":
             orig = x.shape
             x2d = x.reshape(-1, self.in_features).contiguous()
-            # vLLM ScalarType::uint4b8 id == 6 in gptq_marlin_gemm
-            out = self._marlin_ops.gptq_marlin_gemm(
-                x2d,
-                self._marlin_w,
-                self._marlin_s,
-                self._marlin_zp,
-                self._marlin_g_idx,
-                self._marlin_sort_idx,
-                self._marlin_ws,
-                6,
-                x2d.shape[0],
-                self.out_features,
-                self.in_features,
-                True,
-                False,
-                False,
-                False,
-            )
+            if self._marlin_kind == "sgl_kernel":
+                out = self._marlin_ops.gptq_marlin_gemm(
+                    a=x2d,
+                    c=None,
+                    b_q_weight=self._marlin_w,
+                    b_scales=self._marlin_s,
+                    global_scale=None,
+                    b_zeros=self._marlin_zp,
+                    g_idx=self._marlin_g_idx,
+                    perm=self._marlin_sort_idx,
+                    workspace=self._marlin_ws,
+                    b_q_type=self._marlin_qtype,
+                    size_m=x2d.shape[0],
+                    size_n=self.out_features,
+                    size_k=self.in_features,
+                    is_k_full=True,
+                    use_atomic_add=False,
+                    use_fp32_reduce=True,
+                    is_zp_float=False,
+                )
+            else:
+                # vLLM / gptqmodel ScalarType::uint4b8 id == 6 in gptq_marlin_gemm
+                out = self._marlin_ops.gptq_marlin_gemm(
+                    x2d,
+                    self._marlin_w,
+                    self._marlin_s,
+                    self._marlin_zp,
+                    self._marlin_g_idx,
+                    self._marlin_sort_idx,
+                    self._marlin_ws,
+                    6,
+                    x2d.shape[0],
+                    self.out_features,
+                    self.in_features,
+                    True,
+                    False,
+                    False,
+                    False,
+                )
             return out.reshape(*orig[:-1], self.out_features)
         if self.backend == "triton":
             return _triton_w4a16_gemm(x, self.w_packed, self.w_scale, self.group_size)
@@ -552,6 +630,29 @@ def resolve_embed_tokens_cpu(
             return False
         total_vram_bytes = int(torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory)
     return int(total_vram_bytes) < EMBED_CPU_AUTO_VRAM_BYTES
+
+
+VIT_BF16_AUTO_VRAM_BYTES = 14_000_000_000
+
+
+def resolve_vit_weight_dtype(
+    requested: str | None = None,
+    *,
+    total_vram_bytes: int | None = None,
+    environ=None,
+) -> str:
+    """Resolve effective ViT linear weight mode ('bf16' or 'w8a16') for 8-bit ViT checkpoints."""
+    req = config.get_str("VIT_WEIGHT_DTYPE", environ=environ) if requested is None else str(requested)
+    val = ("auto" if req is None else str(req)).strip().lower()
+    if val in ("bf16", "w8a16"):
+        return val
+    if val != "auto":
+        raise ValueError(f"VIT_WEIGHT_DTYPE={req!r}; use one of auto, bf16, w8a16")
+    if total_vram_bytes is None:
+        if not torch.cuda.is_available():
+            return "w8a16"
+        total_vram_bytes = int(torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory)
+    return "bf16" if int(total_vram_bytes) >= VIT_BF16_AUTO_VRAM_BYTES else "w8a16"
 
 
 def embed_lookup(input_ids: torch.Tensor, embed_weight: torch.Tensor) -> torch.Tensor:

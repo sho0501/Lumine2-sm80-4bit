@@ -320,16 +320,55 @@ def main():
                 result['paged_fp8_kv_smoke'] = f'skipped (SM{capability[0]}{capability[1]} has no hardware FP8; using bf16 KV)'
                 result['sm120_fmha_smoke'] = result['sm120_fmha']
 
-            # W4A16 linear smoke check (CUDA Triton/Marlin path: Decode M=1/4 & Prefill M=128/893)
+            # W4A16 linear smoke check & Marlin vs Triton parity/benchmark (4096x4096)
             from sash.kernels.w4a16_marlin import W4A16MarlinLinear
-            wp_test = torch.zeros((64, 16), dtype=torch.int32, device='cuda')
-            ws_test = torch.ones((64, 1), dtype=torch.bfloat16, device='cuda')
-            lin_test = W4A16MarlinLinear(wp_test, ws_test, group_size=128)
+            torch.manual_seed(0)
+            wp_test = torch.randint(
+                -0x80000000, 0x7FFFFFFF, (4096, 4096 // 8), dtype=torch.int32, device='cuda'
+            )
+            ws_test = torch.full((4096, 4096 // 128), 0.02, dtype=torch.bfloat16, device='cuda')
+            lin_auto = W4A16MarlinLinear(wp_test, ws_test, group_size=128, backend='auto')
+            lin_triton = W4A16MarlinLinear(wp_test, ws_test, group_size=128, backend='triton')
             for m_smoke in (1, 4, 128, 893):
-                x_test = torch.randn((1, m_smoke, 128), dtype=torch.bfloat16, device='cuda')
-                y_test = lin_test(x_test)
-                assert y_test.shape == (1, m_smoke, 64) and torch.isfinite(y_test).all()
-            result['w4a16_smoke'] = f'passed (backend={lin_test.backend})'
+                x_test = torch.randn((1, m_smoke, 4096), dtype=torch.bfloat16, device='cuda')
+                y_auto = lin_auto(x_test)
+                assert y_auto.shape == (1, m_smoke, 4096) and torch.isfinite(y_auto).all()
+                if lin_auto.backend == 'marlin' and m_smoke in (1, 893):
+                    y_ref = lin_triton(x_test)
+                    cos = torch.nn.functional.cosine_similarity(
+                        y_auto.float().flatten(), y_ref.float().flatten(), dim=0
+                    ).item()
+                    assert cos > 0.999, f'Marlin vs Triton parity M={m_smoke} cosine too low: {cos}'
+
+            def _bench_lin(mod, m_val):
+                xb = torch.randn((1, m_val, 4096), dtype=torch.bfloat16, device='cuda')
+                for _ in range(3):
+                    mod(xb)
+                torch.cuda.synchronize()
+                ev0 = torch.cuda.Event(enable_timing=True)
+                ev1 = torch.cuda.Event(enable_timing=True)
+                ev0.record()
+                for _ in range(10):
+                    mod(xb)
+                ev1.record()
+                torch.cuda.synchronize()
+                return round(ev0.elapsed_time(ev1) / 10.0, 3)
+
+            bench_res = {
+                'triton_m1_ms': _bench_lin(lin_triton, 1),
+                'triton_m893_ms': _bench_lin(lin_triton, 893),
+            }
+            if lin_auto.backend == 'marlin':
+                bench_res['marlin_m1_ms'] = _bench_lin(lin_auto, 1)
+                bench_res['marlin_m893_ms'] = _bench_lin(lin_auto, 893)
+                bench_res['speedup_m1_x'] = round(
+                    bench_res['triton_m1_ms'] / max(bench_res['marlin_m1_ms'], 1e-6), 2
+                )
+                bench_res['speedup_m893_x'] = round(
+                    bench_res['triton_m893_ms'] / max(bench_res['marlin_m893_ms'], 1e-6), 2
+                )
+            result['w4a16_bench_4096x4096'] = bench_res
+            result['w4a16_smoke'] = f'passed (backend={lin_auto.backend})'
             if capability == (9, 0) and ATTENTION_BACKEND == 'fa3':
                 kc_bf = torch.zeros(1, 512, 4, 256, device='cuda', dtype=torch.bfloat16)
                 vc_bf = torch.zeros(1, 512, 4, 256, device='cuda', dtype=torch.bfloat16)
