@@ -872,6 +872,7 @@ def quantize_model(args: argparse.Namespace) -> None:
         api.upload_folder(
             folder_path=str(output_dir),
             repo_id=args.hf_repo,
+            delete_patterns=["*.safetensors", "model.safetensors.index.json"],
             commit_message=f"Add Lumine2 W4A16 ({args.method}, gs={args.group_size}) checkpoint",
         )
         print(f"[hub] Upload complete: https://huggingface.co/{args.hf_repo}", flush=True)
