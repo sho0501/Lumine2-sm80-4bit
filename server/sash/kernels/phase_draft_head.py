@@ -164,44 +164,54 @@ def _phase_draft_bf16_kernel(
     reasoning = tl.load(PHASE)
     if COMPACT_REASON_OUT and not reasoning:
         return
+    rows = tl.arange(0, BLOCK_M)
+    cols = tile * BLOCK_N + tl.arange(0, BLOCK_N)
+    temp = tl.where(reasoning, reason_temp, action_temp).to(tl.float32)
     if reasoning:
-        weights, count = REASON_W, REASON_N
-    else:
-        weights, count = SHORT_W, SHORT_N
-    if tile * BLOCK_N < count:
-        rows = tl.arange(0, BLOCK_M)
-        cols = tile * BLOCK_N + tl.arange(0, BLOCK_N)
-        acc = tl.zeros((BLOCK_M, BLOCK_N), tl.float32)
-        if reasoning and USE_W8_REASON:
-            r_scale = tl.load(REASON_S + cols, cols < count, other=1.0).to(tl.bfloat16)
-        for offset in tl.range(0, H, BLOCK_H):
-            hs = offset + tl.arange(0, BLOCK_H)
-            x = tl.load(X + rows[:, None] * H + hs[None, :],
-                        (rows[:, None] < M) & (hs[None, :] < H), other=0.)
-            w_raw = tl.load(
-                weights + cols[:, None] * H + hs[None, :],
-                (cols[:, None] < count) & (hs[None, :] < H), other=0.)
-            if reasoning and USE_W8_REASON:
-                w_bf16 = w_raw.to(tl.bfloat16) * r_scale[:, None]
-                acc = tl.dot(x, tl.trans(w_bf16), acc=acc, out_dtype=tl.float32)
-            else:
-                acc = tl.dot(x, tl.trans(w_raw), acc=acc, out_dtype=tl.float32)
-        values = acc.to(tl.bfloat16).to(tl.float32)
-        temp = tl.where(reasoning, reason_temp, action_temp).to(tl.float32)
-        values = tl.where(temp == 1.0, values, values / temp)
-        if COMPACT_REASON_OUT:
-            tl.store(OUT + rows[:, None] * REASON_N + cols[None, :], values,
-                     (rows[:, None] < M) & (cols[None, :] < count))
-            return
-        if reasoning:
+        if tile * BLOCK_N < REASON_N:
+            acc = tl.zeros((BLOCK_M, BLOCK_N), tl.float32)
+            if USE_W8_REASON:
+                r_scale = tl.load(REASON_S + cols, cols < REASON_N, other=1.0).to(tl.bfloat16)
+            for offset in tl.range(0, H, BLOCK_H):
+                hs = offset + tl.arange(0, BLOCK_H)
+                x = tl.load(X + rows[:, None] * H + hs[None, :],
+                            (rows[:, None] < M) & (hs[None, :] < H), other=0.)
+                w_raw = tl.load(
+                    REASON_W + cols[:, None] * H + hs[None, :],
+                    (cols[:, None] < REASON_N) & (hs[None, :] < H), other=0.)
+                if USE_W8_REASON:
+                    w_bf16 = w_raw.to(tl.bfloat16) * r_scale[:, None]
+                    acc = tl.dot(x, tl.trans(w_bf16), acc=acc, out_dtype=tl.float32)
+                else:
+                    acc = tl.dot(x, tl.trans(w_raw), acc=acc, out_dtype=tl.float32)
+            values = acc.to(tl.bfloat16).to(tl.float32)
+            values = tl.where(temp == 1.0, values, values / temp)
+            if COMPACT_REASON_OUT:
+                tl.store(OUT + rows[:, None] * REASON_N + cols[None, :], values,
+                         (rows[:, None] < M) & (cols[None, :] < REASON_N))
+                return
             if HAS_REASON_IDS:
-                output_cols = tl.load(REASON_IDS + cols, cols < count, other=0)
+                output_cols = tl.load(REASON_IDS + cols, cols < REASON_N, other=0)
             else:
                 output_cols = cols.to(tl.int64)
-        else:
-            output_cols = tl.load(SHORT_IDS + cols, cols < count, other=0)
-        tl.store(OUT + rows[:, None] * V + output_cols[None, :], values,
-                 (rows[:, None] < M) & (cols[None, :] < count))
+            tl.store(OUT + rows[:, None] * V + output_cols[None, :], values,
+                     (rows[:, None] < M) & (cols[None, :] < REASON_N))
+    else:
+        if tile * BLOCK_N < SHORT_N:
+            acc = tl.zeros((BLOCK_M, BLOCK_N), tl.float32)
+            for offset in tl.range(0, H, BLOCK_H):
+                hs = offset + tl.arange(0, BLOCK_H)
+                x = tl.load(X + rows[:, None] * H + hs[None, :],
+                            (rows[:, None] < M) & (hs[None, :] < H), other=0.)
+                w_raw = tl.load(
+                    SHORT_W + cols[:, None] * H + hs[None, :],
+                    (cols[:, None] < SHORT_N) & (hs[None, :] < H), other=0.)
+                acc = tl.dot(x, tl.trans(w_raw), acc=acc, out_dtype=tl.float32)
+            values = acc.to(tl.bfloat16).to(tl.float32)
+            values = tl.where(temp == 1.0, values, values / temp)
+            output_cols = tl.load(SHORT_IDS + cols, cols < SHORT_N, other=0)
+            tl.store(OUT + rows[:, None] * V + output_cols[None, :], values,
+                     (rows[:, None] < M) & (cols[None, :] < SHORT_N))
 
 
 def phase_adaptive_draft_head_bf16(
