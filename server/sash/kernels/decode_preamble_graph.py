@@ -244,7 +244,7 @@ def _emit_post_verify_and_d0(ex, drafts, accepts, sampled, max_acc: int, chain_e
         tp_ctx.bcast_i64(ex.draft_id)
 
 
-def install(ex):
+def install(ex, capture: bool = True):
     # Startup only: capturing over an active session would discard recurrent state.
     assert ex.kv_seq.item() == 0 and not hasattr(ex, "spec_preamble_graph")
     from sash.engine import (
@@ -256,7 +256,7 @@ def install(ex):
 
     from sash.diagnostics import spec_diag
 
-    use_unified = is_unified_decode_graph_enabled(ex.tok.device)
+    use_unified = capture and is_unified_decode_graph_enabled(ex.tok.device)
     if use_unified:
         # Validate contiguous underlying storage layout of conv & rec snapshots once at startup.
         for d in ex.dn.values():
@@ -392,6 +392,32 @@ def install(ex):
         if use_unified:
             _emit_post_verify_and_d0(ex, drafts, accepts, sampled, max_acc=3, chain_entries=2)
         return d1, d2, drafts, accepts, sampled, p, q
+
+    if not capture:
+        ex._record_dn_snaps = True
+        ex._eager_preamble_r3 = preamble
+        ex.spec_preamble_graph = None
+        (ex.spec_d1, ex.spec_d2, ex.spec_draft_ids,
+         ex.spec_accepts, ex.spec_sampled, ex.spec_p, ex.spec_q) = preamble()
+        dn = list(ex.dn.values())
+        ex._rec0_list = [d[2] for d in dn]
+        ex._rec1_list = [d[3] for d in dn]
+        ex._rec2_list = [d[4] for d in dn]
+        ex._rec3_list = [d[5] for d in dn]
+        ex._rec_srcs = [ex._rec0_list, ex._rec1_list, ex._rec2_list]
+        ex._rec_srcs_r3 = ex._rec_srcs
+        ex.spec_preamble_graph_r2 = None
+        ex._rec_srcs_r2 = None
+        ex._eager_preamble_r2 = None
+        ex._reset_local() if hasattr(ex, "_reset_local") else ex.reset()
+        for live, value in saved:
+            live.copy_(value)
+        torch.cuda.set_rng_state(rng)
+        if ex.action_grammar is not None:
+            ex.action_grammar.reset()
+        torch.cuda.synchronize()
+        print('[Decode graph] eager mode enabled (DISABLE_CUDA_GRAPH=1)', flush=True)
+        return
 
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())

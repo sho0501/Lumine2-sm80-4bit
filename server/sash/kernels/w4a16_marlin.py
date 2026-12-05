@@ -1,0 +1,424 @@
+"""W4A16 (INT4 symmetric, group_size=128) linear layer for SM80 / SM86 / SM89.
+
+Supports checkpoints exported by ``colab/quantize_lumine2_w4a16.py``
+(``compressed-tensors`` ``pack-quantized`` layout: ``weight_packed`` [N, K//8] int32,
+``weight_scale`` [N, K//group_size] bfloat16, symmetric zero-point 8), as well as
+standard GPTQ layout (``qweight`` [K//8, N], ``scales`` [K//group_size, N]).
+
+Backends (selected by ``W4A16_BACKEND=auto|marlin|triton|torch``):
+  * ``marlin``: native Marlin CUDA kernel (via ``vllm._custom_ops`` or ``gptqmodel``
+    if installed), with load-time repacking and preallocated CUDA-graph workspace.
+  * ``triton``: built-in zero-dependency Triton BF16xINT4 Tensor Core kernel
+    (SM80+ compatible, CUDA-graph safe, no external compilation required).
+  * ``torch``: pure PyTorch reference unpack + ``F.linear`` (CPU/GPU parity).
+"""
+from __future__ import annotations
+
+from functools import lru_cache
+import json
+from pathlib import Path
+from typing import Sequence
+
+import torch
+import torch.nn.functional as F
+
+try:
+    import triton
+    import triton.language as tl
+    _HAS_TRITON = True
+except Exception:  # pragma: no cover - CPU environments without triton
+    triton = None
+    tl = None
+    _HAS_TRITON = False
+
+from sash import config
+
+
+def detect_weight_quant(model_path: str | Path, requested: str | None = None) -> str:
+    """Resolve ``WEIGHT_QUANT`` ('auto', 'fp8', or 'w4a16') from env and checkpoint files."""
+    req = config.get_str("WEIGHT_QUANT") if requested is None else str(requested)
+    if req in ("fp8", "w4a16"):
+        return req
+    if req != "auto":
+        raise ValueError(f"WEIGHT_QUANT={req!r}; use one of auto, fp8, w4a16")
+    root = Path(model_path)
+    qcfg_path = root / "quant_config.json"
+    if qcfg_path.is_file():
+        try:
+            qcfg = json.loads(qcfg_path.read_text(encoding="utf-8"))
+            method = str(qcfg.get("quant_method", "")).lower()
+            if "w4a16" in method or "marlin" in method or qcfg.get("bits") == 4:
+                return "w4a16"
+        except Exception:
+            return "w4a16"
+    cfg_path = root / "config.json"
+    if cfg_path.is_file():
+        try:
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            qc = cfg.get("quantization_config") or {}
+            if isinstance(qc, dict):
+                fmt = str(qc.get("format", "")).lower()
+                qmethod = str(qc.get("quant_method", "")).lower()
+                if "pack-quantized" in fmt or "marlin" in qmethod or "gptq" in qmethod or "awq" in qmethod:
+                    return "w4a16"
+        except Exception:
+            pass
+    return "fp8"
+
+
+def load_quant_config(model_path: str | Path) -> dict:
+    """Read ``quant_config.json`` if present, otherwise return ``{}``."""
+    p = Path(model_path) / "quant_config.json"
+    if not p.is_file():
+        return {}
+    return json.loads(p.read_text(encoding="utf-8"))
+
+
+@lru_cache(maxsize=1)
+def _probe_external_marlin():
+    """Return (kind, ops_module) if an external BF16 Marlin CUDA op is installed."""
+    try:
+        from vllm import _custom_ops as vllm_ops  # type: ignore
+        if hasattr(vllm_ops, "gptq_marlin_gemm") and hasattr(vllm_ops, "gptq_marlin_repack"):
+            return ("vllm", vllm_ops)
+    except Exception:
+        pass
+    try:
+        import gptqmodel_marlin_kernels as gm_ops  # type: ignore
+        if hasattr(gm_ops, "gptq_marlin_gemm") and hasattr(gm_ops, "gptq_marlin_repack"):
+            return ("gptqmodel", gm_ops)
+    except Exception:
+        pass
+    return (None, None)
+
+
+def resolve_w4a16_backend(requested: str | None = None, *, is_cuda: bool = True) -> str:
+    """Resolve effective W4A16 backend ('marlin', 'triton', or 'torch')."""
+    req = config.get_str("W4A16_BACKEND") if requested is None else str(requested)
+    if req not in ("auto", "marlin", "triton", "torch"):
+        raise ValueError(f"W4A16_BACKEND={req!r}; use auto, marlin, triton, or torch")
+    if not is_cuda or req == "torch":
+        return "torch"
+    if req == "marlin":
+        kind, _ = _probe_external_marlin()
+        if kind is None:
+            raise RuntimeError("W4A16_BACKEND=marlin requested, but no Marlin CUDA extension is installed")
+        return "marlin"
+    if req == "triton":
+        if not _HAS_TRITON:
+            raise RuntimeError("W4A16_BACKEND=triton requested, but triton is not installed")
+        return "triton"
+    # auto
+    kind, _ = _probe_external_marlin()
+    if kind is not None:
+        return "marlin"
+    if _HAS_TRITON:
+        return "triton"
+    return "torch"
+
+
+if _HAS_TRITON:
+    @triton.jit
+    def _w4a16_gemm_kernel(
+        X_ptr, W_ptr, S_ptr, Out_ptr,
+        M, N, K,
+        stride_xm, stride_xk,
+        stride_wn, stride_wk,
+        stride_sn, stride_sk,
+        stride_om, stride_on,
+        GROUP_SIZE: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+    ):
+        """BF16 activation x symmetric INT4 (zp=8) weight GEMM/GEMV kernel.
+
+        W_ptr holds [N, K//8] int32 with 8 nibbles packed along K; S_ptr holds
+        [N, K//GROUP_SIZE] bfloat16 scales.
+        """
+        pid_m = tl.program_id(0)
+        pid_n = tl.program_id(1)
+        offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+        offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        m_mask = offs_m < M
+        n_mask = offs_n < N
+
+        k_local = tl.arange(0, BLOCK_K)
+        pack_local = k_local // 8
+        bit_shift = (k_local % 8) * 4
+
+        acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+
+        for k_off in tl.range(0, K, BLOCK_K):
+            offs_k = k_off + k_local
+            k_mask = offs_k < K
+
+            x = tl.load(
+                X_ptr + offs_m[:, None] * stride_xm + offs_k[None, :] * stride_xk,
+                mask=m_mask[:, None] & k_mask[None, :],
+                other=0.0,
+            ).to(tl.bfloat16)
+
+            packed = tl.load(
+                W_ptr + offs_n[:, None] * stride_wn + (k_off // 8 + pack_local)[None, :] * stride_wk,
+                mask=n_mask[:, None] & k_mask[None, :],
+                other=0,
+            )
+            nibbles = (packed >> bit_shift[None, :]) & 0xF
+
+            sc = tl.load(
+                S_ptr + offs_n * stride_sn + (k_off // GROUP_SIZE) * stride_sk,
+                mask=n_mask,
+                other=1.0,
+            ).to(tl.bfloat16)
+
+            w_dq = (nibbles - 8).to(tl.bfloat16) * sc[:, None]
+            acc = tl.dot(x, tl.trans(w_dq), acc=acc, out_dtype=tl.float32)
+
+        tl.store(
+            Out_ptr + offs_m[:, None] * stride_om + offs_n[None, :] * stride_on,
+            acc.to(tl.bfloat16),
+            mask=m_mask[:, None] & n_mask[None, :],
+        )
+
+
+def _triton_w4a16_gemm(
+    x: torch.Tensor,
+    w_packed: torch.Tensor,
+    w_scale: torch.Tensor,
+    group_size: int,
+) -> torch.Tensor:
+    orig_shape = x.shape
+    x2d = x.reshape(-1, orig_shape[-1]).contiguous()
+    M, K = x2d.shape
+    N = w_packed.shape[0]
+    assert w_packed.shape[1] * 8 == K, f"K mismatch: x has {K}, w_packed has {w_packed.shape[1] * 8}"
+    assert group_size in (32, 64, 128), f"Unsupported group_size={group_size}"
+    assert K % group_size == 0
+
+    out = torch.empty((M, N), dtype=x.dtype, device=x.device)
+    block_k = min(128, group_size)
+    if M <= 8:
+        block_m = 16
+        block_n = 16 if N <= 4096 else 32
+        num_warps = 4
+        num_stages = 3
+    else:
+        block_m = 32 if M <= 64 else 64
+        block_n = 64
+        num_warps = 4 if block_m == 32 else 8
+        num_stages = 3
+
+    grid = (triton.cdiv(M, block_m), triton.cdiv(N, block_n))
+    _w4a16_gemm_kernel[grid](
+        x2d, w_packed, w_scale, out,
+        M, N, K,
+        x2d.stride(0), x2d.stride(1),
+        w_packed.stride(0), w_packed.stride(1),
+        w_scale.stride(0), w_scale.stride(1),
+        out.stride(0), out.stride(1),
+        GROUP_SIZE=group_size,
+        BLOCK_M=block_m,
+        BLOCK_N=block_n,
+        BLOCK_K=block_k,
+        num_warps=num_warps,
+        num_stages=num_stages,
+    )
+    return out.reshape(*orig_shape[:-1], N)
+
+
+def unpack_int4_nk_to_bf16(
+    w_packed: torch.Tensor,
+    w_scale: torch.Tensor,
+    group_size: int = 128,
+    zero_point: int = 8,
+) -> torch.Tensor:
+    """Reference unpack of [N, K//8] int32 + [N, K//gs] scale -> [N, K] bfloat16."""
+    n, k_pack = w_packed.shape
+    k = k_pack * 8
+    shifts = torch.arange(0, 32, 4, dtype=torch.int32, device=w_packed.device)
+    # [N, K//8, 8] -> [N, K]
+    nibbles = ((w_packed.unsqueeze(-1) >> shifts) & 0xF).reshape(n, k)
+    signed = (nibbles - zero_point).to(torch.bfloat16)
+    scales_exp = w_scale.to(torch.bfloat16).repeat_interleave(group_size, dim=1)
+    return signed * scales_exp
+
+
+def _nk_to_gptq_qweight(w_packed_nk: torch.Tensor) -> torch.Tensor:
+    """Convert compressed-tensors [N, K//8] int32 (packed along K) -> GPTQ [K//8, N] int32."""
+    n, k_pack = w_packed_nk.shape
+    k = k_pack * 8
+    shifts = torch.arange(0, 32, 4, dtype=torch.int32, device=w_packed_nk.device)
+    nibbles = ((w_packed_nk.unsqueeze(-1) >> shifts) & 0xF).reshape(n, k)  # [N, K]
+    kn = nibbles.t().contiguous().reshape(k_pack, 8, n)
+    qweight = torch.zeros((k_pack, n), dtype=torch.int32, device=w_packed_nk.device)
+    for i in range(8):
+        qweight |= (kn[:, i, :] & 0xF) << (4 * i)
+    return qweight.contiguous()
+
+
+def _gptq_qweight_to_nk(qweight_kn: torch.Tensor) -> torch.Tensor:
+    """Convert GPTQ [K//8, N] int32 (packed along K) -> [N, K//8] int32."""
+    k_pack, n = qweight_kn.shape
+    k = k_pack * 8
+    shifts = torch.arange(0, 32, 4, dtype=torch.int32, device=qweight_kn.device)
+    nibbles = ((qweight_kn.unsqueeze(1) >> shifts.view(1, 8, 1)) & 0xF).reshape(k, n)
+    nk = nibbles.t().contiguous().reshape(n, k_pack, 8)
+    w_packed = torch.zeros((n, k_pack), dtype=torch.int32, device=qweight_kn.device)
+    for i in range(8):
+        w_packed |= (nk[:, :, i] & 0xF) << (4 * i)
+    return w_packed.contiguous()
+
+
+class W4A16MarlinLinear:
+    """Linear projection backed by symmetric INT4 weights + BF16 scales (group_size=128)."""
+
+    def __init__(
+        self,
+        w_packed: torch.Tensor,
+        w_scale: torch.Tensor,
+        *,
+        group_size: int = 128,
+        zero_point: int = 8,
+        backend: str | None = None,
+    ):
+        if w_packed.dtype != torch.int32 or w_packed.ndim != 2:
+            raise ValueError(f"Expected 2D int32 w_packed, got {w_packed.dtype} {tuple(w_packed.shape)}")
+        self.out_features = int(w_packed.shape[0])
+        self.in_features = int(w_packed.shape[1]) * 8
+        self.group_size = int(group_size)
+        self.zero_point = int(zero_point)
+        self.w_packed = w_packed.contiguous()
+        self.w_scale = w_scale.to(torch.bfloat16).contiguous()
+        self.backend = resolve_w4a16_backend(backend, is_cuda=self.w_packed.is_cuda)
+
+        self._marlin_ops = None
+        self._marlin_w = None
+        self._marlin_s = None
+        self._marlin_zp = None
+        self._marlin_g_idx = None
+        self._marlin_sort_idx = None
+        self._marlin_ws = None
+
+        if self.backend == "marlin":
+            self._init_marlin_state()
+
+    def _init_marlin_state(self) -> None:
+        _, ops = _probe_external_marlin()
+        if ops is None:
+            raise RuntimeError("Marlin CUDA ops unavailable")
+        dev = self.w_packed.device
+        qweight_gptq = _nk_to_gptq_qweight(self.w_packed)
+        perm = torch.empty(0, dtype=torch.int32, device=dev)
+        self._marlin_w = ops.gptq_marlin_repack(
+            qweight_gptq, perm, self.in_features, self.out_features, 4
+        )
+        scales_kn = self.w_scale.t().contiguous()
+        if hasattr(ops, "marlin_permute_scales"):
+            self._marlin_s = ops.marlin_permute_scales(
+                scales_kn, self.in_features, self.out_features, self.group_size
+            )
+        else:
+            self._marlin_s = scales_kn
+        self._marlin_zp = torch.empty(0, dtype=torch.int32, device=dev)
+        self._marlin_g_idx = torch.empty(0, dtype=torch.int32, device=dev)
+        self._marlin_sort_idx = torch.empty(0, dtype=torch.int32, device=dev)
+        self._marlin_ws = torch.zeros(
+            max(1, (self.out_features // 64) * 16), dtype=torch.int32, device=dev
+        )
+        self._marlin_ops = ops
+
+    def __call__(self, x: torch.Tensor) -> torch.Tensor:
+        if self.backend == "marlin":
+            orig = x.shape
+            x2d = x.reshape(-1, self.in_features).contiguous()
+            # vLLM ScalarType::uint4b8 id == 6 in gptq_marlin_gemm
+            out = self._marlin_ops.gptq_marlin_gemm(
+                x2d,
+                self._marlin_w,
+                self._marlin_s,
+                self._marlin_zp,
+                self._marlin_g_idx,
+                self._marlin_sort_idx,
+                self._marlin_ws,
+                6,
+                x2d.shape[0],
+                self.out_features,
+                self.in_features,
+                True,
+                False,
+                False,
+                False,
+            )
+            return out.reshape(*orig[:-1], self.out_features)
+        if self.backend == "triton":
+            return _triton_w4a16_gemm(x, self.w_packed, self.w_scale, self.group_size)
+        w_bf16 = unpack_int4_nk_to_bf16(
+            self.w_packed, self.w_scale, group_size=self.group_size, zero_point=self.zero_point
+        )
+        return F.linear(x, w_bf16)
+
+    @classmethod
+    def from_safetensors(
+        cls,
+        sd: dict[str, torch.Tensor],
+        prefix: str,
+        device: str | torch.device,
+        *,
+        group_size: int = 128,
+        backend: str | None = None,
+        row_slice: tuple[int, int] | None = None,
+        col_slice: tuple[int, int] | None = None,
+    ) -> "W4A16MarlinLinear":
+        """Load one linear projection from compressed-tensors or GPTQ safetensors keys."""
+        if f"{prefix}.weight_packed" in sd:
+            wp = sd[f"{prefix}.weight_packed"]
+            ws = sd[f"{prefix}.weight_scale"]
+        elif f"{prefix}.qweight" in sd:
+            wp = _gptq_qweight_to_nk(sd[f"{prefix}.qweight"])
+            ws = sd[f"{prefix}.scales"].t().contiguous()
+        else:
+            raise KeyError(f"Missing W4A16 tensors for prefix {prefix!r}")
+
+        if row_slice is not None:
+            r0, r1 = row_slice
+            wp = wp[r0:r1].contiguous()
+            ws = ws[r0:r1].contiguous()
+        if col_slice is not None:
+            c0, c1 = col_slice
+            if c0 % group_size != 0 or c1 % group_size != 0:
+                raise ValueError(f"col_slice {col_slice} must align to group_size={group_size}")
+            wp = wp[:, c0 // 8 : c1 // 8].contiguous()
+            ws = ws[:, c0 // group_size : c1 // group_size].contiguous()
+
+        return cls(
+            wp.to(device),
+            ws.to(torch.bfloat16).to(device),
+            group_size=group_size,
+            backend=backend,
+        )
+
+    @classmethod
+    def from_cat(
+        cls,
+        sd: dict[str, torch.Tensor],
+        prefixes: Sequence[str],
+        device: str | torch.device,
+        *,
+        group_size: int = 128,
+        backend: str | None = None,
+    ) -> "W4A16MarlinLinear":
+        """Concatenate multiple out_features-aligned projections (e.g. gate+up or q+k+v)."""
+        wps, wss = [], []
+        for pref in prefixes:
+            if f"{pref}.weight_packed" in sd:
+                wps.append(sd[f"{pref}.weight_packed"])
+                wss.append(sd[f"{pref}.weight_scale"])
+            elif f"{pref}.qweight" in sd:
+                wps.append(_gptq_qweight_to_nk(sd[f"{pref}.qweight"]))
+                wss.append(sd[f"{pref}.scales"].t().contiguous())
+            else:
+                raise KeyError(f"Missing W4A16 tensors for prefix {pref!r}")
+        wp = torch.cat(wps, dim=0).contiguous().to(device)
+        ws = torch.cat(wss, dim=0).to(torch.bfloat16).contiguous().to(device)
+        return cls(wp, ws, group_size=group_size, backend=backend)

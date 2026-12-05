@@ -250,6 +250,8 @@ def main():
         result['arch_profile'] = {
             'arch_name': arch.arch_name,
             'sm_count': arch.sm_count,
+            'supports_fp8': arch.supports_fp8,
+            'default_kv_cache_dtype': arch.default_kv_cache_dtype,
             'kv_backend_kind': arch.kv_backend_kind,
             'decode_nsplit': arch.decode_nsplit,
             'unified_decode_graph': arch.unified_decode_graph,
@@ -276,43 +278,57 @@ def main():
             output = flash_attn_with_kvcache(q, kc, vc, k=k, v=v, cache_seqlens=length, causal=True)
             assert torch.isfinite(output).all()
             assert torch.equal(kc[:, 8:10], k) and torch.equal(vc[:, 8:10], v)
-            from sash.kernels import paged_kv as pkv
-            kp = pkv.alloc_paged_pool(512, 4, 256, torch.float8_e4m3fn, 'cuda')
-            vp = pkv.alloc_paged_pool(512, 4, 256, torch.float8_e4m3fn, 'cuda')
-            pos0 = torch.tensor(0, device='cuda', dtype=torch.int32)
-            kf = torch.randn(512, 4, 256, device='cuda', dtype=torch.bfloat16).to(torch.float8_e4m3fn)
-            vf = torch.randn(512, 4, 256, device='cuda', dtype=torch.bfloat16).to(torch.float8_e4m3fn)
-            pkv.paged_append(kp, pos0, kf)
-            pkv.paged_append(vp, pos0, vf)
-            if sm120_ready:
-                sm120_mod = sm120_fmha
-                qf = torch.randn(16, 16, 256, device='cuda', dtype=torch.bfloat16).to(torch.float8_e4m3fn)
-                bt = torch.arange(pkv.num_pages(512), dtype=torch.int32, device='cuda').unsqueeze(0)
-                sl = torch.tensor([512], dtype=torch.int32, device='cuda')
-                cu = torch.tensor([0, 16], device='cuda', dtype=torch.int32)
-                sm_count = torch.cuda.get_device_properties('cuda').multi_processor_count
-                b = sm120_mod._paged_kv_split_bounds(
-                    [16], [512], 16, True, pkv.PAGE_SIZE, sm_count,
-                    0, 1 << 30, sm120_mod._gqa_pack_size(16, 4, 128),
-                )
-                pts = b[0] if b is not None else [0, pkv.num_pages(512)]
-                ranges = torch.tensor([[pts[c], pts[c + 1]] for c in range(len(pts) - 1)],
-                                      dtype=torch.int32, device='cuda')
-                nc = ranges.shape[0]
-                op = torch.empty(16 * nc, 16, 256, device='cuda', dtype=torch.bfloat16)
-                lse = torch.empty(16 * nc, 16, device='cuda', dtype=torch.float32)
-                sm120_mod.sm120_fmha_fp8_paged_prefill(
-                    qf, kp, vp, op, block_tables=bt, seqlens_kv=sl,
-                    cu_seqlens_q=cu, is_causal=True, sm_scale=256 ** -0.5,
-                    max_seqlen_q=16, kv_tile_ranges=ranges, lse=lse)
-                out_split = op.unsqueeze(0) if nc == 1 else pkv.merge_split_kv(op, lse, 16, nc)
-                assert torch.isfinite(out_split).all()
-                result['sm120_fmha_smoke'] = 'passed'
+            if arch.supports_fp8:
+                from sash.kernels import paged_kv as pkv
+                kp = pkv.alloc_paged_pool(512, 4, 256, torch.float8_e4m3fn, 'cuda')
+                vp = pkv.alloc_paged_pool(512, 4, 256, torch.float8_e4m3fn, 'cuda')
+                pos0 = torch.tensor(0, device='cuda', dtype=torch.int32)
+                kf = torch.randn(512, 4, 256, device='cuda', dtype=torch.bfloat16).to(torch.float8_e4m3fn)
+                vf = torch.randn(512, 4, 256, device='cuda', dtype=torch.bfloat16).to(torch.float8_e4m3fn)
+                pkv.paged_append(kp, pos0, kf)
+                pkv.paged_append(vp, pos0, vf)
+                if sm120_ready:
+                    sm120_mod = sm120_fmha
+                    qf = torch.randn(16, 16, 256, device='cuda', dtype=torch.bfloat16).to(torch.float8_e4m3fn)
+                    bt = torch.arange(pkv.num_pages(512), dtype=torch.int32, device='cuda').unsqueeze(0)
+                    sl = torch.tensor([512], dtype=torch.int32, device='cuda')
+                    cu = torch.tensor([0, 16], device='cuda', dtype=torch.int32)
+                    sm_count = torch.cuda.get_device_properties('cuda').multi_processor_count
+                    b = sm120_mod._paged_kv_split_bounds(
+                        [16], [512], 16, True, pkv.PAGE_SIZE, sm_count,
+                        0, 1 << 30, sm120_mod._gqa_pack_size(16, 4, 128),
+                    )
+                    pts = b[0] if b is not None else [0, pkv.num_pages(512)]
+                    ranges = torch.tensor([[pts[c], pts[c + 1]] for c in range(len(pts) - 1)],
+                                          dtype=torch.int32, device='cuda')
+                    nc = ranges.shape[0]
+                    op = torch.empty(16 * nc, 16, 256, device='cuda', dtype=torch.bfloat16)
+                    lse = torch.empty(16 * nc, 16, device='cuda', dtype=torch.float32)
+                    sm120_mod.sm120_fmha_fp8_paged_prefill(
+                        qf, kp, vp, op, block_tables=bt, seqlens_kv=sl,
+                        cu_seqlens_q=cu, is_causal=True, sm_scale=256 ** -0.5,
+                        max_seqlen_q=16, kv_tile_ranges=ranges, lse=lse)
+                    out_split = op.unsqueeze(0) if nc == 1 else pkv.merge_split_kv(op, lse, 16, nc)
+                    assert torch.isfinite(out_split).all()
+                    result['sm120_fmha_smoke'] = 'passed'
+                else:
+                    result['sm120_fmha_smoke'] = result['sm120_fmha']
+                qd_p = torch.randn(1, 4, 16, 256, device='cuda', dtype=torch.bfloat16)
+                assert torch.isfinite(pkv.fused_decode_attn_fp8_paged(
+                    qd_p, kp, vp, torch.tensor([12], dtype=torch.int32, device='cuda'), 4, 256 ** -0.5)).all()
             else:
+                result['paged_fp8_kv_smoke'] = f'skipped (SM{capability[0]}{capability[1]} has no hardware FP8; using bf16 KV)'
                 result['sm120_fmha_smoke'] = result['sm120_fmha']
-            qd_p = torch.randn(1, 4, 16, 256, device='cuda', dtype=torch.bfloat16)
-            assert torch.isfinite(pkv.fused_decode_attn_fp8_paged(
-                qd_p, kp, vp, torch.tensor([12], dtype=torch.int32, device='cuda'), 4, 256 ** -0.5)).all()
+
+            # W4A16 linear smoke check (CUDA Triton/Marlin path)
+            from sash.kernels.w4a16_marlin import W4A16MarlinLinear
+            wp_test = torch.zeros((64, 16), dtype=torch.int32, device='cuda')
+            ws_test = torch.ones((64, 1), dtype=torch.bfloat16, device='cuda')
+            lin_test = W4A16MarlinLinear(wp_test, ws_test, group_size=128)
+            x_test = torch.randn((1, 4, 128), dtype=torch.bfloat16, device='cuda')
+            y_test = lin_test(x_test)
+            assert y_test.shape == (1, 4, 64) and torch.isfinite(y_test).all()
+            result['w4a16_smoke'] = f'passed (backend={lin_test.backend})'
             if capability == (9, 0) and ATTENTION_BACKEND == 'fa3':
                 kc_bf = torch.zeros(1, 512, 4, 256, device='cuda', dtype=torch.bfloat16)
                 vc_bf = torch.zeros(1, 512, 4, 256, device='cuda', dtype=torch.bfloat16)

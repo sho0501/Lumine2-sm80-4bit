@@ -435,17 +435,35 @@ class ContigBF16Backend(KVCacheBackend):
             vc[:, :n].copy_(v_saved)
 
 
-KV_CACHE_DTYPES = ("fp8", "bf16")
+KV_CACHE_DTYPES = ("auto", "fp8", "bf16")
+
+
+def resolve_kv_cache_dtype(arch: ArchProfile, requested: str | None = "auto") -> str:
+    """Resolve KV_CACHE_DTYPE honoring hardware FP8 support and safe SM80+ defaults."""
+    req = "auto" if requested is None else str(requested)
+    if req not in KV_CACHE_DTYPES:
+        raise ValueError(f"KV_CACHE_DTYPE={requested!r}; use one of {', '.join(KV_CACHE_DTYPES)}")
+    if req == "auto":
+        return arch.default_kv_cache_dtype
+    if req == "fp8" and not arch.supports_fp8:
+        import warnings
+        warnings.warn(
+            f"KV_CACHE_DTYPE='fp8' is not supported on {arch.arch_name} {arch.capability}; "
+            "falling back to 'bf16'.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        return "bf16"
+    return req
 
 
 def make_kv_backend(
     arch: ArchProfile, q_heads: int, kv_heads: int, head_dim: int, dtype: torch.dtype,
-    kv_cache_dtype: str = "fp8",
+    kv_cache_dtype: str = "auto",
 ) -> KVCacheBackend:
     """FP8 picks the architecture's FP8 layout; bf16 uses ContigBF16Backend everywhere."""
-    if kv_cache_dtype not in KV_CACHE_DTYPES:
-        raise ValueError(f"KV_CACHE_DTYPE={kv_cache_dtype!r}; use one of {', '.join(KV_CACHE_DTYPES)}")
-    if kv_cache_dtype == "bf16":
+    resolved = resolve_kv_cache_dtype(arch, kv_cache_dtype)
+    if resolved == "bf16":
         return ContigBF16Backend(arch, q_heads, kv_heads, head_dim, dtype)
     if arch.kv_backend_kind == "sm90_contig_fp8_vt":
         return SM90ContigFP8VTBackend(arch, q_heads, kv_heads, head_dim, dtype)

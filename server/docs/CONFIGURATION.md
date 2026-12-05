@@ -89,6 +89,12 @@ Checkpoint location, KV cache capacity and the context length used during fine-t
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">Local checkpoint directory (config.json, safetensors, tokenizer). Required to serve.</td>
     </tr>
     <tr>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">WEIGHT_<wbr>QUANT</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">auto</code> | <code style="white-space: normal; overflow-wrap: anywhere;">fp8</code> | <code style="white-space: normal; overflow-wrap: anywhere;">w4a16</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">auto</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">Weight quantization format: auto (detect quant_<wbr>config.json -&gt; w4a16, else fp8), fp8, or w4a16.</td>
+    </tr>
+    <tr>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">MAX_<wbr>LEN</code></td>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">int</td>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">131072</code></td>
@@ -200,7 +206,7 @@ Action-frame windows, retained thoughts and cache maintenance. Frame counts here
 
 ## C. Sampling
 
-Target-model temperature and top-p settings for thoughts and actions. You can try adjusting them yourself for better results in a particular game. Draft proposal temperatures are listed under [MTP](#mtp).
+Target-model temperature and top-p settings for thoughts and actions. Draft proposal temperatures are listed under [MTP](#mtp).
 
 ### Common Settings
 
@@ -504,9 +510,9 @@ KV cache precision, attention backends and architecture-specific kernel switches
   <tbody>
     <tr>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">KV_<wbr>CACHE_<wbr>DTYPE</code></td>
-      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">fp8</code> | <code style="white-space: normal; overflow-wrap: anywhere;">bf16</code></td>
-      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">fp8</code></td>
-      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">KV cache of the attention layers. fp8 uses the architecture&#x27;s FP8 layout (paged on SM120 and other GPUs, contiguous on SM90); bf16 keeps contiguous BF16 keys and values on any GPU: higher precision, twice the KV memory, FlashAttention decode.</td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">auto</code> | <code style="white-space: normal; overflow-wrap: anywhere;">fp8</code> | <code style="white-space: normal; overflow-wrap: anywhere;">bf16</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">auto</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">KV cache of the attention layers. auto selects fp8 on SM90/<wbr>SM120 and safe bf16 on SM80/<wbr>SM86/<wbr>SM89; fp8 falls back to bf16 on SM80/<wbr>SM86 (no hardware FP8) and enables paged FP8 on SM89+.</td>
     </tr>
     <tr>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">ATTENTION_<wbr>BACKEND</code></td>
@@ -529,6 +535,18 @@ KV cache precision, attention backends and architecture-specific kernel switches
     </tr>
   </thead>
   <tbody>
+    <tr>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">W4A16_<wbr>BACKEND</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">auto</code> | <code style="white-space: normal; overflow-wrap: anywhere;">marlin</code> | <code style="white-space: normal; overflow-wrap: anywhere;">triton</code> | <code style="white-space: normal; overflow-wrap: anywhere;">torch</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">auto</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">W4A16 linear kernel backend: auto (prefer Marlin CUDA extension if available, else Triton), marlin, triton, or torch. <em>(advanced)</em></td>
+    </tr>
+    <tr>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">DISABLE_<wbr>CUDA_<wbr>GRAPH</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">bool</td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">0</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">Disable ViT/<wbr>decode/<wbr>MTP CUDA graph capture and run in eager mode for debugging/<wbr>validation. <em>(advanced)</em></td>
+    </tr>
     <tr>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">SM90_<wbr>FA3_<wbr>KV</code></td>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">bool</td>

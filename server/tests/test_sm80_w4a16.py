@@ -1,0 +1,160 @@
+"""CPU & mock unit tests for SM80/SM86/SM89 profiles, BF16 KV fallback, and W4A16 linear."""
+import json
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+import warnings
+
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import torch
+import torch.nn.functional as F
+
+from sash import config
+from sash.kernels import arch_profile as ap
+from sash.kernels.kv_backend import ContigBF16Backend, PagedFP8Backend, make_kv_backend, resolve_kv_cache_dtype
+from sash.kernels.w4a16_marlin import (
+    W4A16MarlinLinear,
+    detect_weight_quant,
+    unpack_int4_nk_to_bf16,
+)
+
+
+def _pack_sym_int4_nk(q_signed: torch.Tensor) -> torch.Tensor:
+    """Pack signed [-8, 7] tensor [N, K] into compressed-tensors [N, K//8] int32 (zp=8)."""
+    n, k = q_signed.shape
+    assert k % 8 == 0
+    u = (q_signed.to(torch.int32) + 8).clamp(0, 15).reshape(n, k // 8, 8)
+    packed = torch.zeros((n, k // 8), dtype=torch.int32)
+    for i in range(8):
+        packed |= (u[:, :, i] & 0xF) << (4 * i)
+    return packed
+
+
+class SM80ProfileTests(unittest.TestCase):
+    def test_sm80_sm86_sm89_profiles_and_kv_fallback(self):
+        for cap, name, supports_fp8 in (
+            ((8, 0), "sm80", False),
+            ((8, 6), "sm86", False),
+            ((8, 9), "sm89", True),
+        ):
+            with self.subTest(cap=cap):
+                # Even if FP8 flags are forced in env on SM80/SM86, hardware guard keeps them off.
+                prof = ap.resolve_arch_profile(
+                    cap,
+                    sm_count=58,
+                    kv_heads=4,
+                    env={"FUSED_FP8_DECODE": "1", "VIT_FP8_OPT": "1"},
+                )
+                self.assertEqual(prof.arch_name, name)
+                self.assertTrue(prof.is_sm80_family)
+                self.assertEqual(prof.supports_fp8, supports_fp8)
+                self.assertEqual(prof.default_kv_cache_dtype, "bf16")
+                self.assertEqual(prof.vit_attn_mode, "fa_varlen")
+                self.assertFalse(prof.unified_decode_graph)
+                self.assertEqual(prof.fused_fp8_decode, supports_fp8)
+                self.assertEqual(prof.vit_fp8_opt, supports_fp8)
+
+                # auto KV_CACHE_DTYPE -> ContigBF16Backend on all SM80+ cards
+                be_auto = make_kv_backend(prof, 16, 4, 256, torch.bfloat16, "auto")
+                self.assertIsInstance(be_auto, ContigBF16Backend)
+
+                if not supports_fp8:
+                    with warnings.catch_warnings(record=True) as rec:
+                        warnings.simplefilter("always")
+                        resolved = resolve_kv_cache_dtype(prof, "fp8")
+                    self.assertEqual(resolved, "bf16")
+                    self.assertTrue(any("falling back to 'bf16'" in str(w.message) for w in rec))
+                    be_fp8 = make_kv_backend(prof, 16, 4, 256, torch.bfloat16, "fp8")
+                    self.assertIsInstance(be_fp8, ContigBF16Backend)
+                else:
+                    be_fp8 = make_kv_backend(prof, 16, 4, 256, torch.bfloat16, "fp8")
+                    self.assertIsInstance(be_fp8, PagedFP8Backend)
+                    self.assertFalse(be_fp8.uses_sm120_prefill)
+
+    def test_recommended_backend_is_fa2_on_sm80_family(self):
+        with unittest.mock.patch("torch.cuda.is_available", return_value=True), \
+             unittest.mock.patch("torch.cuda.get_device_capability", return_value=(8, 9)):
+            self.assertEqual(config.recommended_backend(), "fa2")
+
+
+class W4A16LinearTests(unittest.TestCase):
+    def test_detect_weight_quant_auto_and_override(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "config.json").write_text("{}")
+            self.assertEqual(detect_weight_quant(root, "auto"), "fp8")
+            (root / "quant_config.json").write_text(
+                json.dumps({"quant_method": "w4a16_marlin", "bits": 4, "group_size": 128})
+            )
+            self.assertEqual(detect_weight_quant(root, "auto"), "w4a16")
+            self.assertEqual(detect_weight_quant(root, "fp8"), "fp8")
+            self.assertEqual(detect_weight_quant(root, "w4a16"), "w4a16")
+
+    def test_int4_pack_unpack_and_linear_parity(self):
+        torch.manual_seed(7)
+        n, k, gs = 64, 256, 128
+        q_signed = torch.randint(-8, 8, (n, k), dtype=torch.int32)
+        scales = (torch.rand((n, k // gs), dtype=torch.bfloat16) * 0.1 + 0.01)
+        w_packed = _pack_sym_int4_nk(q_signed)
+
+        w_ref = q_signed.to(torch.bfloat16) * scales.repeat_interleave(gs, dim=1)
+        w_unpacked = unpack_int4_nk_to_bf16(w_packed, scales, group_size=gs)
+        torch.testing.assert_close(w_unpacked, w_ref, rtol=0, atol=0)
+
+        lin = W4A16MarlinLinear(w_packed, scales, group_size=gs, backend="torch")
+        x = torch.randn((1, 4, k), dtype=torch.bfloat16)
+        got = lin(x)
+        expected = F.linear(x, w_ref)
+        torch.testing.assert_close(got, expected, rtol=0, atol=0)
+
+    def test_from_cat_concatenates_gateup_or_qkv(self):
+        n1, n2, k, gs = 64, 128, 256, 128
+        q1 = torch.randint(-8, 8, (n1, k), dtype=torch.int32)
+        q2 = torch.randint(-8, 8, (n2, k), dtype=torch.int32)
+        s1 = torch.ones((n1, k // gs), dtype=torch.bfloat16) * 0.05
+        s2 = torch.ones((n2, k // gs), dtype=torch.bfloat16) * 0.08
+        sd = {
+            "p.gate_proj.weight_packed": _pack_sym_int4_nk(q1),
+            "p.gate_proj.weight_scale": s1,
+            "p.up_proj.weight_packed": _pack_sym_int4_nk(q2),
+            "p.up_proj.weight_scale": s2,
+        }
+        lin = W4A16MarlinLinear.from_cat(sd, ["p.gate_proj", "p.up_proj"], "cpu", group_size=gs, backend="torch")
+        self.assertEqual(lin.out_features, n1 + n2)
+        self.assertEqual(lin.in_features, k)
+        x = torch.randn((2, 3, k), dtype=torch.bfloat16)
+        out = lin(x)
+        ref1 = F.linear(x, q1.to(torch.bfloat16) * s1.repeat_interleave(gs, dim=1))
+        ref2 = F.linear(x, q2.to(torch.bfloat16) * s2.repeat_interleave(gs, dim=1))
+        torch.testing.assert_close(out, torch.cat([ref1, ref2], dim=-1), rtol=0, atol=0)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+    def test_cuda_triton_w4a16_parity_and_cuda_graph(self):
+        n, k, gs = 128, 256, 128
+        q_signed = torch.randint(-8, 8, (n, k), dtype=torch.int32)
+        scales = (torch.rand((n, k // gs), dtype=torch.bfloat16) * 0.1 + 0.01)
+        w_packed = _pack_sym_int4_nk(q_signed)
+        lin_triton = W4A16MarlinLinear(w_packed.cuda(), scales.cuda(), group_size=gs, backend="triton")
+        lin_ref = W4A16MarlinLinear(w_packed.cuda(), scales.cuda(), group_size=gs, backend="torch")
+        for m in (1, 4, 33):
+            x = torch.randn((1, m, k), dtype=torch.bfloat16, device="cuda")
+            got = lin_triton(x)
+            ref = lin_ref(x)
+            torch.testing.assert_close(got, ref, rtol=2e-2, atol=5e-2)
+        # Verify CUDA Graph capture & replay safety
+        x_g = torch.randn((1, 4, k), dtype=torch.bfloat16, device="cuda")
+        lin_triton(x_g)
+        torch.cuda.synchronize()
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g):
+            y_g = lin_triton(x_g)
+        g.replay()
+        torch.cuda.synchronize()
+        torch.testing.assert_close(y_g, lin_ref(x_g), rtol=2e-2, atol=5e-2)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -146,3 +146,108 @@ def phase_adaptive_draft_head(x, full_w, full_scale, short_w, short_scale,
         H=hidden, BLOCK_M=16, BLOCK_N=64, BLOCK_H=block_h, USE_FP16=use_fp16,
         num_warps=4, num_stages=3)
     return out.reshape(*x.shape[:-1], out_cols)
+
+
+@triton.jit
+def _phase_draft_bf16_kernel(
+    X, REASON_W, REASON_IDS, SHORT_W, SHORT_IDS,
+    PHASE, OUT,
+    reason_temp, action_temp,
+    M: tl.constexpr, V: tl.constexpr, REASON_N: tl.constexpr,
+    SHORT_N: tl.constexpr, HAS_REASON_IDS: tl.constexpr,
+    COMPACT_REASON_OUT: tl.constexpr,
+    H: tl.constexpr, BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr, BLOCK_H: tl.constexpr,
+):
+    tile = tl.program_id(0)
+    reasoning = tl.load(PHASE)
+    if COMPACT_REASON_OUT and not reasoning:
+        return
+    if reasoning:
+        weights, count = REASON_W, REASON_N
+    else:
+        weights, count = SHORT_W, SHORT_N
+    if tile * BLOCK_N < count:
+        rows = tl.arange(0, BLOCK_M)
+        cols = tile * BLOCK_N + tl.arange(0, BLOCK_N)
+        acc = tl.zeros((BLOCK_M, BLOCK_N), tl.float32)
+        for offset in tl.range(0, H, BLOCK_H):
+            hs = offset + tl.arange(0, BLOCK_H)
+            x = tl.load(X + rows[:, None] * H + hs[None, :],
+                        (rows[:, None] < M) & (hs[None, :] < H), other=0.)
+            w_raw = tl.load(
+                weights + cols[:, None] * H + hs[None, :],
+                (cols[:, None] < count) & (hs[None, :] < H), other=0.)
+            acc = tl.dot(x, tl.trans(w_raw), acc=acc, out_dtype=tl.float32)
+        values = acc.to(tl.bfloat16).to(tl.float32)
+        temp = tl.where(reasoning, reason_temp, action_temp).to(tl.float32)
+        values = tl.where(temp == 1.0, values, values / temp)
+        if COMPACT_REASON_OUT:
+            tl.store(OUT + rows[:, None] * REASON_N + cols[None, :], values,
+                     (rows[:, None] < M) & (cols[None, :] < count))
+            return
+        if reasoning:
+            if HAS_REASON_IDS:
+                output_cols = tl.load(REASON_IDS + cols, cols < count, other=0)
+            else:
+                output_cols = cols.to(tl.int64)
+        else:
+            output_cols = tl.load(SHORT_IDS + cols, cols < count, other=0)
+        tl.store(OUT + rows[:, None] * V + output_cols[None, :], values,
+                 (rows[:, None] < M) & (cols[None, :] < count))
+
+
+def phase_adaptive_draft_head_bf16(
+    x, full_w, short_w, short_ids, reasoning_phase,
+    reason_w=None, reason_ids=None,
+    reason_temp: float = 1.0, action_temp: float = 1.0,
+    vocab_size: int | None = None,
+    compact_reason_out: bool = False,
+):
+    """BF16 variant of ``phase_adaptive_draft_head`` for SM80+/W4A16 (no FP8 ops)."""
+    if x.dtype != torch.bfloat16 or not x.is_cuda:
+        raise ValueError('Phase-adaptive BF16 draft head requires CUDA BF16 activations')
+    if reasoning_phase.dtype != torch.bool or reasoning_phase.numel() != 1:
+        raise ValueError('reasoning_phase must be a scalar bool CUDA tensor')
+    has_reason_short = reason_ids is not None
+    if has_reason_short:
+        if reason_w is None:
+            raise ValueError('reason_w is required when reason_ids is provided')
+        rw, rids = reason_w, reason_ids
+    else:
+        rw, rids = (full_w if reason_w is None else reason_w), short_ids
+    if rw.dtype != torch.bfloat16 or short_w.dtype != torch.bfloat16:
+        raise ValueError('BF16 head weights must be torch.bfloat16')
+    if short_ids.dtype != torch.long or (has_reason_short and reason_ids.dtype != torch.long):
+        raise ValueError('short_ids and reason_ids must be int64 real vocabulary IDs')
+    tensors = (rw, rids, short_w, short_ids, reasoning_phase)
+    if any(t.device != x.device or not t.is_contiguous() for t in tensors):
+        raise ValueError('All head inputs must be contiguous on the activation device')
+    hidden = x.shape[-1]
+    vocab = int(vocab_size) if vocab_size is not None else full_w.shape[0]
+    reason_n, shortlist = rw.shape[0], short_w.shape[0]
+    if (rw.shape != (reason_n, hidden) or short_w.shape != (shortlist, hidden)
+            or short_ids.numel() != shortlist or not 0 < shortlist <= vocab
+            or (has_reason_short and (reason_ids.numel() != reason_n or not 0 < reason_n <= vocab))):
+        raise ValueError('BF16 head shape mismatch')
+    x2d = x.reshape(-1, hidden).contiguous()
+    rows = x2d.shape[0]
+    if rows > 16:
+        raise ValueError('This experimental MTP head supports at most 16 activation rows')
+    if compact_reason_out:
+        out = torch.empty((rows, reason_n), dtype=torch.float32, device=x.device)
+        out_cols = reason_n
+    else:
+        out = torch.full((rows, vocab), -1e30, dtype=torch.float32, device=x.device)
+        out_cols = vocab
+    max_n = reason_n if compact_reason_out else max(reason_n, shortlist)
+    profile = get_arch_profile(x.device)
+    block_h = profile.draft_block_h
+    _phase_draft_bf16_kernel[(triton.cdiv(max_n, 64),)](
+        x2d, rw, rids, short_w, short_ids, reasoning_phase, out,
+        float(reason_temp), float(action_temp),
+        M=rows, V=vocab, REASON_N=reason_n, SHORT_N=shortlist,
+        HAS_REASON_IDS=has_reason_short, COMPACT_REASON_OUT=compact_reason_out,
+        H=hidden, BLOCK_M=16, BLOCK_N=64, BLOCK_H=block_h,
+        num_warps=4, num_stages=3)
+    return out.reshape(*x.shape[:-1], out_cols)

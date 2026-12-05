@@ -1,0 +1,17 @@
+# SM80 / SM86 / SM89 (Ampere / Ada) & Google Colab (CUDA 12.x, Python 3.11-3.13)
+# Install CUDA-enabled torch/torchvision, flash-attn, and causal-conv1d first (or via prebuilt wheels),
+# then: pip install -r requirements-sm80.txt && pip install --no-deps -e .
+transformers>=4.51.0
+tokenizers>=0.21.0
+flash-linear-attention>=0.2.0
+fla-core>=0.2.0
+safetensors>=0.4.3
+Pillow>=10.0.0
+numpy>=1.26.0
+fastapi>=0.115.0
+uvicorn>=0.30.0
+huggingface-hub>=0.25.0
+einops>=0.8.0
+orjson>=3.10.0
+packaging>=24.0
+compressed-tensors>=0.9.0

@@ -75,22 +75,24 @@ def random_qkv(n, dtype, device):
 
 
 class SelectionTests(unittest.TestCase):
-    def test_bf16_is_opt_in_on_every_architecture(self):
-        for capability, sm_count, fp8_backend in (((9, 0), 132, SM90ContigFP8VTBackend),
-                                                   ((12, 0), 170, PagedFP8Backend),
-                                                   ((8, 9), 128, PagedFP8Backend)):
+    def test_bf16_is_opt_in_on_sm90_sm120_and_default_on_sm80_family(self):
+        for capability, sm_count, default_backend in (((9, 0), 132, SM90ContigFP8VTBackend),
+                                                     ((12, 0), 170, PagedFP8Backend),
+                                                     ((8, 9), 58, ContigBF16Backend),
+                                                     ((8, 0), 108, ContigBF16Backend)):
             with self.subTest(capability=capability):
                 prof = ap.resolve_arch_profile(capability, sm_count=sm_count, kv_heads=KV_HEADS, env={})
                 default = make_kv_backend(prof, Q_HEADS, KV_HEADS, HEAD_DIM, torch.bfloat16)
-                self.assertIsInstance(default, fp8_backend)
+                self.assertIsInstance(default, default_backend)
                 bf16 = make_kv_backend(prof, Q_HEADS, KV_HEADS, HEAD_DIM, torch.bfloat16, "bf16")
                 self.assertIsInstance(bf16, ContigBF16Backend)
                 self.assertEqual((bf16.kind, bf16.kv_dtype_name), ("contig_bf16", "bf16"))
                 self.assertFalse(bf16.is_sm90_contig_fp8 or bf16.uses_sm120_prefill)
 
-    def test_setting_defaults_to_fp8_and_rejects_unknown_values(self):
-        self.assertEqual(config.get_str("KV_CACHE_DTYPE", environ={}), "fp8")
+    def test_setting_defaults_to_auto_and_rejects_unknown_values(self):
+        self.assertEqual(config.get_str("KV_CACHE_DTYPE", environ={}), "auto")
         self.assertEqual(config.get_str("KV_CACHE_DTYPE", environ={"KV_CACHE_DTYPE": "bf16"}), "bf16")
+        self.assertEqual(config.get_str("KV_CACHE_DTYPE", environ={"KV_CACHE_DTYPE": "fp8"}), "fp8")
         for value in ("fp16", "BF16", "1"):
             with self.subTest(value=value), self.assertRaisesRegex(ValueError, "KV_CACHE_DTYPE"):
                 config.validate({"KV_CACHE_DTYPE": value})

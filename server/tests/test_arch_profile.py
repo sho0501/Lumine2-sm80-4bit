@@ -67,7 +67,7 @@ class ArchProfileTests(unittest.TestCase):
         self.assertEqual(backend.nsplit, 32)
 
     def test_generic_capability_defaults(self):
-        for cap in ((8, 9), None):
+        for cap in ((7, 5), None):
             with self.subTest(cap=cap):
                 prof = ap.resolve_arch_profile(cap, sm_count=128, kv_heads=4, env={})
                 self.assertEqual(prof.arch_name, "generic")

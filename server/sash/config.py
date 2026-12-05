@@ -59,6 +59,10 @@ SETTINGS: tuple[Setting, ...] = (
     _s("MODEL_PATH", "path", None, MODEL,
        "Local checkpoint directory (config.json, safetensors, tokenizer). Required to serve.",
        "本地模型检查点目录，包含 config.json、safetensors 权重和分词器。启动服务时必须提供。"),
+    _s("WEIGHT_QUANT", "str", "auto", MODEL,
+       "Weight quantization format: auto (detect quant_config.json -> w4a16, else fp8), fp8, or w4a16.",
+       "权重量化格式：auto（检测到 quant_config.json 时启用 w4a16，否则使用 fp8）、fp8 或 w4a16。",
+       choices=("auto", "fp8", "w4a16")),
     _s("MAX_LEN", "int", "131072", MODEL, "KV cache capacity in tokens.",
        "KV 缓存容量，以 token 数计。"),
     _s("TRAIN_LEN", "int", "131072", MODEL,
@@ -162,12 +166,21 @@ SETTINGS: tuple[Setting, ...] = (
        "Skip the startup Triton warmup (first requests will JIT-compile).",
        "跳过启动时的 Triton 预热；最初的请求将触发即时编译（JIT）。", advanced=True),
     # ── kernels and hardware ─────────────────────────────────────────────────
-    _s("KV_CACHE_DTYPE", "str", "fp8", HARDWARE,
-       "KV cache of the attention layers. fp8 uses the architecture's FP8 layout (paged on "
-       "SM120 and other GPUs, contiguous on SM90); bf16 keeps contiguous BF16 keys and values "
-       "on any GPU: higher precision, twice the KV memory, FlashAttention decode.",
-       "注意力层 KV 缓存的数据类型。fp8 使用对应架构的 FP8 布局（SM120 等 GPU 使用分页布局，SM90 使用连续布局）；bf16 在所有 GPU 上使用连续 BF16 键值缓存，精度更高、KV 显存占用加倍，并使用 FlashAttention 解码。",
-       choices=("fp8", "bf16")),
+    _s("KV_CACHE_DTYPE", "str", "auto", HARDWARE,
+       "KV cache of the attention layers. auto selects fp8 on SM90/SM120 and safe bf16 on SM80/SM86/SM89; "
+       "fp8 falls back to bf16 on SM80/SM86 (no hardware FP8) and enables paged FP8 on SM89+.",
+       "注意力层 KV 缓存的数据类型。auto 在 SM90/SM120 上默认 fp8，在 SM80/SM86/SM89 上默认安全的 bf16；"
+       "fp8 在不支持硬件 FP8 的 SM80/SM86 上自动回退到 bf16，在 SM89+ 上启用分页 FP8。",
+       choices=("auto", "fp8", "bf16")),
+    _s("W4A16_BACKEND", "str", "auto", HARDWARE,
+       "W4A16 linear kernel backend: auto (prefer Marlin CUDA extension if available, else Triton), "
+       "marlin, triton, or torch.",
+       "W4A16 线性层内核后端：auto（优先 Marlin CUDA 扩展，否则使用 Triton）、marlin、triton 或 torch。",
+       advanced=True, choices=("auto", "marlin", "triton", "torch")),
+    _s("DISABLE_CUDA_GRAPH", "bool", "0", HARDWARE,
+       "Disable ViT/decode/MTP CUDA graph capture and run in eager mode for debugging/validation.",
+       "禁用 ViT/解码/MTP 的 CUDA 图捕获，以 Eager 模式运行用于调试与数值验证。",
+       advanced=True),
     _s("ATTENTION_BACKEND", "str", None, HARDWARE,
        "Prefill attention: fa3 (Hopper) or fa2. Default: fa3 on SM90, fa2 elsewhere.",
        "预填充注意力后端，可选 fa3（Hopper）或 fa2。默认在 SM90 上使用 fa3，在其他 GPU 上使用 fa2。"),

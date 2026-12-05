@@ -57,20 +57,38 @@ def is_sm90_gpu(device=None) -> bool:
 class ArchProfile:
     """Immutable per-device hardware & tuning profile."""
 
-    arch_name: str               # "sm90" | "sm120" | "generic"
-    capability: tuple[int, int]  # e.g. (9, 0) or (12, 0)
+    arch_name: str               # "sm80" | "sm86" | "sm89" | "sm90" | "sm120" | "generic"
+    capability: tuple[int, int]  # e.g. (8, 9), (9, 0), or (12, 0)
     sm_count: int
-    use_fast_accum: bool         # True on SM90 (Hopper FP8 WGMMA), False on SM120
-    kv_backend_kind: str         # "sm90_contig_fp8_vt" | "paged_fp8"
-    decode_nsplit: int           # 33 on 132-SM H100 NVL, 32 on SM120/generic
-    gdn_bv: int                  # 8 on SM90, 16 on SM120/generic
-    draft_block_h: int           # 256 on SM90, 128 on SM120/generic
-    draft_use_fp16: bool         # True on SM90 (cvt.rn.f16x2.e4m3x2), False on SM120
-    vit_attn_mode: str           # "sm90_split96_wgmma" on SM90 | "fa_varlen" on SM120/generic
+    use_fast_accum: bool         # True on SM90 (Hopper FP8 WGMMA), False elsewhere
+    kv_backend_kind: str         # "sm90_contig_fp8_vt" | "paged_fp8" | "contig_bf16"
+    decode_nsplit: int           # 33 on 132-SM H100 NVL, 32 on SM120/SM80+/generic
+    gdn_bv: int                  # 8 on SM90, 16 on SM120/SM80+/generic
+    draft_block_h: int           # 256 on SM90, 128 on SM120/SM80+/generic
+    draft_use_fp16: bool         # True on SM90 (cvt.rn.f16x2.e4m3x2), False elsewhere
+    vit_attn_mode: str           # "sm90_split96_wgmma" on SM90 | "fa_varlen" elsewhere
     unified_decode_graph: bool   # Default True on SM90; env-overridable via UNIFIED_DECODE_GRAPH
-    fused_fp8_decode: bool       # Default True on SM90; env-overridable via FUSED_FP8_DECODE
-    vit_fp8_opt: bool            # Default True on SM90; env-overridable via VIT_FP8_OPT
+    fused_fp8_decode: bool       # Default True on SM90; disabled when not supports_fp8
+    vit_fp8_opt: bool            # Default True on SM90; disabled when not supports_fp8
     tp_size: int = 1             # 1 (single GPU) or 2 (SM90 NV12 Fused P2P TP2)
+    supports_fp8: bool = True    # False on SM80/SM86 (no hardware FP8 Tensor Cores)
+    default_kv_cache_dtype: str = "fp8"  # "bf16" on SM80/SM86/SM89, "fp8" on SM90/SM120
+
+    @property
+    def is_sm80(self) -> bool:
+        return self.capability == (8, 0)
+
+    @property
+    def is_sm86(self) -> bool:
+        return self.capability == (8, 6)
+
+    @property
+    def is_sm89(self) -> bool:
+        return self.capability == (8, 9)
+
+    @property
+    def is_sm80_family(self) -> bool:
+        return self.capability in ((8, 0), (8, 6), (8, 9))
 
     @property
     def is_sm90(self) -> bool:
@@ -79,6 +97,15 @@ class ArchProfile:
     @property
     def is_sm120(self) -> bool:
         return self.capability == (12, 0)
+
+
+_SM_ARCH_NAMES = {
+    (8, 0): "sm80",
+    (8, 6): "sm86",
+    (8, 9): "sm89",
+    (9, 0): "sm90",
+    (12, 0): "sm120",
+}
 
 
 def resolve_arch_profile(
@@ -90,14 +117,21 @@ def resolve_arch_profile(
     """Pure resolver for an explicit (capability, sm_count, env) tuple (unit-testable on CPU)."""
     cap = capability if capability is not None else (0, 0)
     is_90 = cap == (9, 0)
-    is_120 = cap == (12, 0)
+    is_80_family = cap in ((8, 0), (8, 6), (8, 9))
+    supports_fp8 = cap not in ((8, 0), (8, 6))
 
-    arch_name = "sm90" if is_90 else ("sm120" if is_120 else "generic")
+    arch_name = _SM_ARCH_NAMES.get(cap, "generic")
     tp_size = config.get_int("TP_SIZE", environ=env)
     if tp_size not in (1, 2):
         raise ValueError(f"TP_SIZE must be 1 or 2, got {tp_size}")
     use_sm90_kv = is_90 and config.get_bool("SM90_FA3_KV", environ=env)
-    kv_backend_kind = "sm90_contig_fp8_vt" if use_sm90_kv else "paged_fp8"
+    default_kv_dtype = "bf16" if is_80_family else "fp8"
+    if use_sm90_kv:
+        kv_backend_kind = "sm90_contig_fp8_vt"
+    elif default_kv_dtype == "bf16":
+        kv_backend_kind = "contig_bf16"
+    else:
+        kv_backend_kind = "paged_fp8"
 
     if use_sm90_kv:
         default_nsplit = max(32, sm_count // max(kv_heads, 1)) if sm_count else (66 if tp_size == 2 else 33)
@@ -117,9 +151,11 @@ def resolve_arch_profile(
         draft_use_fp16=is_90,
         vit_attn_mode="sm90_split96_wgmma" if is_90 else "fa_varlen",
         unified_decode_graph=config.get_bool("UNIFIED_DECODE_GRAPH", is_90, environ=env),
-        fused_fp8_decode=config.get_bool("FUSED_FP8_DECODE", is_90, environ=env),
-        vit_fp8_opt=config.get_bool("VIT_FP8_OPT", is_90, environ=env),
+        fused_fp8_decode=supports_fp8 and config.get_bool("FUSED_FP8_DECODE", is_90, environ=env),
+        vit_fp8_opt=supports_fp8 and config.get_bool("VIT_FP8_OPT", is_90, environ=env),
         tp_size=tp_size,
+        supports_fp8=supports_fp8,
+        default_kv_cache_dtype=default_kv_dtype,
     )
 
 
