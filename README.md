@@ -9,6 +9,42 @@
 
 <p align="center"><strong>English</strong> · <a href="README.zh-CN.md">简体中文</a></p>
 
+## Fork: SM80+ (Ampere / Ada) & 4-bit (W4A16) Support
+
+> **SM80+ / 4-bit フォーク版について:** このリポジトリは [LumineResearch/Lumine2](https://github.com/LumineResearch/Lumine2)（Apache-2.0）のフォークであり、SASH 2段階メモリ・Action Grammar・MTP 先読み・OpenAI 互換 API・`/health` を維持したまま、**SM80 (A100) / SM86 (RTX 30系) / SM89 (Colab L4 / RTX 40系)** と **W4A16 量子化（`group_size=128`）** に対応しています。オリジナルの SM90 (H100) / SM120 (RTX 5090) 向け FP8 パスもそのまま維持されています。
+
+This fork extends [LumineResearch/Lumine2](https://github.com/LumineResearch/Lumine2) (Apache-2.0) to run the real-time SASH serving engine (`server/`) on **NVIDIA Ampere / Ada GPUs** using **4-bit W4A16** checkpoints, while keeping upstream SM90 (H100) / SM120 (RTX 5090) FP8 paths intact:
+
+- **Supported SM80+ GPUs:** `sm80` (A100 40/80 GB), `sm86` (RTX 30 series), `sm89` (Google Colab L4 24 GB / RTX 40 series). Uses FlashAttention-2 (`fa2`), disables SM90/SM120-only FP8 kernels, and falls back `KV_CACHE_DTYPE` to safe `bf16` on SM80/SM86 (with `bf16` as the safe default on SM89 and optional `fp8`).
+- **W4A16 (`group_size=128`, symmetric INT4 weights + BF16 activations):** Auto-detected from `quant_config.json` (`WEIGHT_QUANT=auto`), dispatching LLM body linear layers via `W4A16MarlinLinear` (`marlin` / built-in `triton` / `torch` reference) while keeping Vision Encoder (`model.visual.*`), `embed_tokens`, `lm_head`, `mtp.*`, LayerNorm/RMSNorm, and GDN small parameter layers in BF16.
+- **CUDA 12.x / Colab Support:** Relaxed Python requirement (`>=3.11`) in [`server/pyproject.toml`](server/pyproject.toml) and added [`server/requirements-sm80.txt`](server/requirements-sm80.txt). Technical details are documented in [`PORTING_NOTES.md`](PORTING_NOTES.md).
+
+### Fork Quick Start (Google Colab / SM80+)
+
+1. **Clone this fork:**
+   ```bash
+   git clone https://github.com/sho0501/Lumine2-sm80-4bit.git
+   cd Lumine2-sm80-4bit
+   ```
+2. **Quantize `LumineResearch/Lumine2-EN` to W4A16 (Colab L4 / A100):**
+   Open and run [`colab/quantize_lumine2_w4a16.ipynb`](colab/quantize_lumine2_w4a16.ipynb) (backed by [`colab/quantize_lumine2_w4a16.py`](colab/quantize_lumine2_w4a16.py)) to export the W4A16 safetensors + `quant_config.json` checkpoint (~8.4 GB total) to Google Drive or Hugging Face Hub.
+3. **Run Server Smoke Test, Benchmark & Connect Windows Client (Colab L4 / A100):**
+   Open and run [`colab/test_lumine2_sm80_colab.ipynb`](colab/test_lumine2_sm80_colab.ipynb) to install `server/requirements-sm80.txt`, run `python -m sash.check_install --smoke`, launch `start.sh` & verify `/health`, run a 20-step 720p inference benchmark, and optionally expose port `8000` via `cloudflared` for `client/run.py` on Windows.
+
+### Key Fork Environment Variables
+
+| Variable | Default | Description |
+|---|---:|---|
+| `WEIGHT_QUANT` | `auto` | `auto` (detect `quant_config.json` -> `w4a16`, else `fp8`), `fp8`, or `w4a16` |
+| `W4A16_BACKEND` | `auto` | `auto` (prefer Marlin CUDA extension, else Triton), `marlin`, `triton`, or `torch` |
+| `KV_CACHE_DTYPE` | `auto` | `auto` (`fp8` on SM90/SM120, safe `bf16` on SM80/SM86/SM89), `fp8` (falls back to `bf16` on SM80/SM86), or `bf16` |
+| `DISABLE_CUDA_GRAPH` | `0` | Set `1` to disable ViT/decode/MTP CUDA graph capture (eager validation mode) |
+| `MAX_LEN` | `131072` | KV cache capacity in tokens (use `32768` / `65536` for 12–24 GB VRAM GPUs) |
+
+---
+
+*Below is the original upstream `LumineResearch/Lumine2` documentation.*
+
 <p align="center">
   <a href="docs/teaser.jpg"><img src="docs/teaser.jpg" width="100%" alt="Lumine 2: real-time generalist agent completing full-length AAA games"></a>
 </p>

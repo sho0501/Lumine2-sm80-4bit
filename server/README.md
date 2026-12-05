@@ -7,7 +7,9 @@ Real-time inference and an OpenAI-compatible API for Lumine 2, built on Qwen3.5-
 
 <a id="deployment"></a>
 
-**Requirements:** Linux / WSL2 · Python 3.13 · CUDA 13.0 / 13.3 · NVIDIA RTX 5090 (SM120) / H100 (SM90); other GPUs are not guaranteed.
+**Requirements:**
+- **Upstream FP8:** Linux / WSL2 · Python 3.13 · CUDA 13.0 / 13.3 · NVIDIA RTX 5090 (SM120) / H100 (SM90).
+- **This Fork (SM80+ / W4A16):** Linux / WSL2 / Google Colab · Python 3.11–3.13 · CUDA 12.4–13.3 · NVIDIA A100 (SM80) / RTX 30 series (SM86) / L4 & RTX 40 series (SM89) via [`requirements-sm80.txt`](requirements-sm80.txt) and W4A16 checkpoints (`WEIGHT_QUANT=auto|w4a16`).
 
 <details>
 <summary>Deployment: local WSL2 or a separate Linux server</summary>
