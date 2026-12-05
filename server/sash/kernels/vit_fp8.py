@@ -390,8 +390,24 @@ def vit_blocks_forward_fp8(
     cos: torch.Tensor,
     sin: torch.Tensor,
     tp_ctx=None,
+    start_block: int = 0,
+    end_block: int | None = None,
+    resume_h=None,
+    emit_h: bool = False,
 ) -> torch.Tensor:
-    """Run all ViT transformer blocks on `xi` [N, D] in place using fused FP8 epilogues."""
+    """Run ViT transformer blocks ``[start_block, end_block)`` on `xi` [N, D]
+    in place using fused FP8 epilogues.
+
+    With the defaults this is exactly the original full-stack call.  A
+    split call is state-compatible with a full call: each block's FC2
+    epilogue either folds the *next* block's LayerNorm into the workspace
+    (when that block is in the same call) or, for the last block of the
+    call, performs the plain residual add -- so resuming with
+    ``start_block`` at a later call reproduces the full run row-for-row
+    (up to attention mixing across the row subset).  STC-Cacher uses this
+    to run the early blocks on all patches and the remaining blocks only
+    on changed patches.
+    """
     N, D = xi.shape
     H_full = vit_w.heads
     HD = D // H_full
@@ -430,16 +446,29 @@ def vit_blocks_forward_fp8(
         from sash.kernels.attention_backend import bidirectional_attention_into
         from sash.kernels.kernels import fused_vit_qkv_bias_rope
 
-    # Initial LayerNorm + RowFP8 for block 0 (no residual add).
-    b0 = blocks[0]
-    _vit_add_scaled_bias_ln_rowfp8[(N,)](
-        xi, xi, h_sc, unit, b0.proj_b, b0.n1w, b0.n1b, h_fp8, h_sc,
-        N, xi.stride(0), D=D, BLOCK=block_d, EPS=1e-6, HAS_RESIDUAL=False,
-        num_warps=4,
-    )
+    # Initial LayerNorm + RowFP8 for the first block of this call (no
+    # residual add; the BIAS argument is unused with HAS_RESIDUAL=False).
+    # With `resume_h` the caller supplies the (h_fp8, h_sc) pair that a
+    # previous call emitted with `emit_h` -- computed from the float32
+    # residual before its BF16 rounding -- which makes a split run match
+    # the full run at the boundary instead of re-deriving the LN from the
+    # rounded residual stream.
+    if end_block is None:
+        end_block = len(blocks)
+    if resume_h is not None:
+        h_fp8.copy_(resume_h[0])
+        h_sc.copy_(resume_h[1])
+    else:
+        b0 = blocks[start_block]
+        _vit_add_scaled_bias_ln_rowfp8[(N,)](
+            xi, xi, h_sc, unit, b0.proj_b, b0.n1w, b0.n1b, h_fp8, h_sc,
+            N, xi.stride(0), D=D, BLOCK=block_d, EPS=1e-6, HAS_RESIDUAL=False,
+            num_warps=4,
+        )
 
     n_blocks = len(blocks)
-    for bi, vb in enumerate(blocks):
+    for bi in range(start_block, end_block):
+        vb = blocks[bi]
         qkv_raw = torch._scaled_mm(
             h_fp8, vb.qkv_fp8.t(), scale_a=unit, scale_b=unit,
             out_dtype=torch.bfloat16, use_fast_accum=use_fast_accum,
@@ -508,7 +537,8 @@ def vit_blocks_forward_fp8(
             fc2_row_sc, fc2_w_sc = unit_row, unit
         else:
             fc2_row_sc, fc2_w_sc = fc1_sc, vb.fc2_s
-        if bi + 1 < n_blocks:
+        if bi + 1 < end_block or (emit_h and bi + 1 == end_block
+                                   and bi + 1 < n_blocks):
             nb = blocks[bi + 1]
             _vit_add_scaled_bias_ln_rowfp8[(N,)](
                 xi, fc2_raw, fc2_row_sc, fc2_w_sc, vb.fc2_b, nb.n1w, nb.n1b, h_fp8, h_sc,
@@ -520,4 +550,9 @@ def vit_blocks_forward_fp8(
                 xi, fc2_raw, fc2_row_sc, fc2_w_sc, vb.fc2_b, N, D=D, BLOCK=block_d,
                 num_warps=4,
             )
+    if emit_h and end_block < n_blocks:
+        # The last block's epilogue already folded blocks[end_block]'s LN
+        # into the workspace; hand a private copy to the caller so a later
+        # resume can start from it exactly.
+        return xi, (h_fp8.clone(), h_sc.clone())
     return xi

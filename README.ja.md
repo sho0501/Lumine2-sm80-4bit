@@ -150,6 +150,38 @@ $env:MODEL_API_URL="http://127.0.0.1:8000/v1/chat/completions"
 
 ---
 
+## 視覚トークン圧縮＋STC-Cacher（最速設定・ランチャーではデフォルト ON）
+
+エンジン本体ではデフォルト OFF の、環境変数で切り替えられる2つの最適化です（起動スクリプトが有効化します）。
+
+- **GeoPrune＋STC-Pruner＋DriveSink 風補償**（`VISION_PRUNE_*`）: ViT の後段で、空間残差エネルギー（GeoPrune、主成分は3ステップべき乗法で除去）と前フレームとの時間変化（STC-Pruner）をブレンドして視覚トークンをスコアリングし、上位 `VISION_PRUNE_KEEP_RATIO` の割合だけを元の順序・元の3D M-RoPE 座標のまま保持します。落としたトークンは、その平均特徴 × `VISION_PRUNE_SINK_ALPHA` を `<|vision_start|>` 埋め込みへ加算して補償します。
+- **STC-Cacher**（`STC_CACHER_*`）: ViT 内部で先頭 `STC_CACHER_SPLIT_LAYER` 層だけ全パッチを実行し、変化の大きい上位 `STC_CACHER_ACTIVE_RATIO` のパッチだけ残りの層を通し、他は前フレームの特徴を再利用します。静止フレームでは残りの層を丸ごとスキップし、`STC_CACHER_REFRESH_EVERY` ステップごとにフル計算します。
+
+Modal L4 実測（FP8 KV、実ゲームフレーム、高モーション区間：サイバーパンク2077 @1800秒＋原神 @60秒、計40ステップ、prune 0.50 / sink 0.15 / STC active 0.60）:
+
+| 指標 | ベースライン | Prune＋STC-Cacher |
+|---|---:|---:|
+| Prefill 合計（ViT＋LLM） | 406.9 ms | **302.9 ms（−25.6%）** |
+| ViT | 72.4 ms | **47.7 ms（−34%）** |
+| LLM prefill | 334.4 ms | 255.2 ms |
+| KL（対ベースライン） | — | 0.0526 |
+| Key F1 / Exact | — | 1.000 / 1.000 |
+| 行動文法 | 40/40 | 40/40 |
+
+低モーション区間では ViT がさらに短縮します（73.4 → 42.4 ms、完全静止フレームでは約10 ms）。精度100%に戻すには `VISION_PRUNE_KEEP_RATIO=1.0` と `STC_CACHER_ENABLE=0` を設定してください。
+
+**Windows:** `server\start_windows.bat` が未設定の環境変数に最速設定を自動適用します。
+**Linux / WSL2:** インストーラ状態に依存しない uv ランチャーを使ってください。
+
+```bash
+cd server
+bash start_linux.sh                      # 最速設定がデフォルト ON
+DRY_RUN=1 bash start_linux.sh            # 解決済み設定の表示のみ
+VISION_PRUNE_KEEP_RATIO=1.0 STC_CACHER_ENABLE=0 bash start_linux.sh  # 精度100%
+```
+
+---
+
 ## ドキュメント
 
 - 移植調査ノート・変更点詳細：[`PORTING_NOTES.md`](PORTING_NOTES.md)

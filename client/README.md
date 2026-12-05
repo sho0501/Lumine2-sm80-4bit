@@ -116,6 +116,37 @@ After restructuring the package or changing its command entry point, rerun `pyth
 
 </details>
 
+## Fork-Added Playback Options
+
+These options were added by this fork to keep controls responsive when
+server inference takes 350–400 ms per step (RTX 4070 / L4 class GPUs).
+
+- `--time-scale FLOAT` (default 1.0): multiplier for each 33 ms action
+  slice. When inference exceeds ~200 ms, stretch slices so key/mouse
+  actions are not cut short — **1.4–1.8 is recommended** for 350–400 ms
+  servers.
+- `--crop-window` + `--process-name EXE`: capture only the target window's
+  client area (`GetClientRect` + `ClientToScreen`) instead of the full
+  monitor, then resize to 1280×720. `--process-name` selects/focuses the
+  game window, e.g. `--process-name "GenshinImpact.exe"`.
+- `--mouse-scale FACTOR|auto` (default `auto`): scales model mouse dx/dy.
+  With `--crop-window`, `auto` uses `client_w/1920` and `client_h/1080`;
+  otherwise it is 1.0. Pass an explicit factor to override.
+- `LUMINE_SMOOTH_HANDOFF=1` (default on): while the next inference batch is
+  in flight, held keys/mouse movement hand off smoothly instead of stopping
+  abruptly at the slice boundary. Set `=0` for immediate stops.
+- `LUMINE_MOUSE_INERTIA=1` (default on): exponential mouse-velocity decay
+  while waiting for the next batch, so view movement glides rather than
+  jerking. Disable with `--no-mouse-inertia` or `LUMINE_MOUSE_INERTIA=0`.
+
+Example (windowed game, 350–400 ms server):
+
+```powershell
+python run.py --process-name "GenshinImpact.exe" --game genshin_impact_en `
+  --instruction "Explore nearby area" --crop-window `
+  --time-scale 1.6 --mouse-scale auto --start-delay 5
+```
+
 ## 4. License
 
 Original Lumine 2 code and documentation are licensed under the [Apache License 2.0](LICENSE). Third-party dependencies retain their respective licenses and copyright notices.

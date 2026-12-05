@@ -151,6 +151,55 @@ Stop the agent immediately at any time with **Ctrl+F12** or **Ctrl+C**.
 
 ---
 
+## Vision-Token Pruning + STC-Cacher (Fastest Settings, Default ON in Launchers)
+
+Two complementary, environment-switchable optimizations (both default OFF in
+the engine itself; the launch scripts below enable them):
+
+- **GeoPrune + STC-Pruner + DriveSink** (`VISION_PRUNE_*`): after the ViT,
+  vision tokens are scored by spatial residual energy (GeoPrune, dominant
+  component removed via 3-step power iteration) blended with temporal change
+  against the previous frame (STC-Pruner). The top `VISION_PRUNE_KEEP_RATIO`
+  fraction is kept in original order with original 3D M-RoPE coordinates;
+  dropped tokens are compensated by adding `VISION_PRUNE_SINK_ALPHA` × their
+  mean feature to the `<|vision_start|>` embedding (DriveSink-style).
+- **STC-Cacher** (`STC_CACHER_*`): inside the ViT, only the first
+  `STC_CACHER_SPLIT_LAYER` blocks run on every patch; the top
+  `STC_CACHER_ACTIVE_RATIO` most-changed patches run through the remaining
+  blocks and the rest reuse the previous frame's features. Static frames
+  skip the remaining blocks entirely; a full refresh runs every
+  `STC_CACHER_REFRESH_EVERY` steps.
+
+Measured on Modal L4 (FP8 KV, real game frames, high-motion segments,
+Cyberpunk 2077 @1800 s + Genshin @60 s, 40 steps, prune 0.50 / sink 0.15 /
+STC active 0.60):
+
+| Metric | Baseline | Prune + STC-Cacher |
+|---|---:|---:|
+| Prefill total (ViT + LLM) | 406.9 ms | **302.9 ms (−25.6%)** |
+| ViT | 72.4 ms | **47.7 ms (−34%)** |
+| LLM prefill | 334.4 ms | 255.2 ms |
+| KL vs baseline | — | 0.0526 |
+| Key F1 / Exact | — | 1.000 / 1.000 |
+| Action grammar | 40/40 | 40/40 |
+
+On a low-motion segment the ViT drops further (73.4 → 42.4 ms, and ~10 ms on
+fully static frames). Restore 100% accuracy any time with
+`VISION_PRUNE_KEEP_RATIO=1.0` and `STC_CACHER_ENABLE=0`.
+
+**Windows:** `server\start_windows.bat` applies the fastest settings
+automatically when the variables are not already set.
+**Linux / WSL2:** use the self-contained uv launcher (no installer state):
+
+```bash
+cd server
+bash start_linux.sh                      # fastest settings ON by default
+DRY_RUN=1 bash start_linux.sh            # print resolved config only
+VISION_PRUNE_KEEP_RATIO=1.0 STC_CACHER_ENABLE=0 bash start_linux.sh  # 100% accuracy
+```
+
+---
+
 ## Documentation
 
 - Porting notes & architecture audit: [`PORTING_NOTES.md`](PORTING_NOTES.md)

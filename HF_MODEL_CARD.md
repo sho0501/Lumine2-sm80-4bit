@@ -48,15 +48,30 @@ start_windows.bat
 <summary>Linux / WSL2 &amp; Google Colab</summary>
 
 - **Google Colab (L4 / A100):** Open [`colab/test_lumine2_sm80_colab.ipynb`](https://github.com/sho0501/Lumine2-sm80-4bit/blob/main/colab/test_lumine2_sm80_colab.ipynb).
-- **Linux / WSL2:**
+- **Linux / WSL2 (uv launcher, fastest settings ON by default):**
   ```bash
-  git clone https://github.com/sho0501/Lumine2-sm80-4bit.git && cd Lumine2-sm80-4bit
-  hf download sho0501/Lumine2-EN-W4A16 --local-dir ~/models/Lumine2-EN-W4A16
-  python colab/install_sm80_deps.py --server-dir server --venv-dir server/.venv --python-version 3.12 --wheel-cache-dir ""
-  cd server && MODEL_PATH=~/models/Lumine2-EN-W4A16 KV_CACHE_DTYPE=fp8 MAX_LEN=32768 bash start.sh --port 8000 --idle-reset-secs 3600
+  git clone https://github.com/sho0501/Lumine2-sm80-4bit.git && cd Lumine2-sm80-4bit/server
+  bash start_linux.sh   # creates .venv via uv, downloads this checkpoint, starts the server
   ```
+  The full installer-based flow (`colab/install_sm80_deps.py` + `start.sh`) remains available; see the repository README.
 
 </details>
+
+## Fastest Settings: Vision-Token Pruning + STC-Cacher
+
+Both launchers enable these by default (engine defaults stay OFF;
+`VISION_PRUNE_KEEP_RATIO=1.0` + `STC_CACHER_ENABLE=0` restores 100%
+accuracy):
+
+- `VISION_PRUNE_KEEP_RATIO=0.50`, `VISION_PRUNE_SINK_ALPHA=0.15` —
+  GeoPrune + STC-Pruner keep half the vision tokens after the ViT, with
+  DriveSink-style compensation of the dropped tokens.
+- `STC_CACHER_ENABLE=1`, `STC_CACHER_ACTIVE_RATIO=0.60` — STC-Cacher
+  reuses unchanged ViT patches across frames.
+
+Measured on Modal L4 (FP8 KV, high-motion game segments, 40 steps):
+prefill total 406.9 → **302.9 ms (−25.6%)**, ViT 72.4 → **47.7 ms (−34%)**,
+KL 0.0526, Key F1 1.000, Exact 1.000, action grammar 40/40.
 
 ## Recommended Windows Client Settings (RTX 4070 / L4)
 
