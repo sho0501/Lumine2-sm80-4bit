@@ -19,9 +19,14 @@ import numpy as np
 
 from lumine2_client.env import windows_input as inputs
 from lumine2_client.env.window_crop import (
+    MOUSE_REF_HEIGHT,
+    MOUSE_REF_WIDTH,
+    MouseScaler,
     crop_frame_to_rect,
     enable_dpi_awareness,
     get_window_client_crop_rect,
+    get_window_client_size,
+    parse_mouse_scale,
 )
 
 
@@ -104,7 +109,7 @@ class ActionTimer:
 class GeneralGameEnv(gym.Env):
     def __init__(self, obs_fps=5, action_fps=30, monitor_index=1,
                  *, stop_event=None, process_name=None,
-                 crop_window=False, time_scale=1.0):
+                 crop_window=False, time_scale=1.0, mouse_scale="auto"):
         super().__init__()
         if obs_fps <= 0 or action_fps < obs_fps:
             raise ValueError("Expected action_fps >= obs_fps > 0")
@@ -115,6 +120,8 @@ class GeneralGameEnv(gym.Env):
         self.time_scale = float(time_scale)
         self.action_duration = (1 / action_fps) * self.time_scale
         self.crop_window = bool(crop_window)
+        self.mouse_scale = parse_mouse_scale(mouse_scale)
+        self._mouse_scaler = MouseScaler()
         self._last_crop_rect = None
         self._crop_warned = False
         self.max_frame_age_seconds = MAX_FRAME_AGE_SECONDS
@@ -192,6 +199,29 @@ class GeneralGameEnv(gym.Env):
         self.capture_closed.set()
 
 
+    def _resolve_mouse_scale(self):
+        if isinstance(self.mouse_scale, float):
+            return (self.mouse_scale, self.mouse_scale)
+        if not self.crop_window:
+            return (1.0, 1.0)
+        if self._last_crop_rect is not None:
+            x0, y0, x1, y1 = self._last_crop_rect
+            w, h = x1 - x0, y1 - y0
+            if w > 0 and h > 0:
+                return (w / MOUSE_REF_WIDTH, h / MOUSE_REF_HEIGHT)
+        if self.game_hwnd:
+            try:
+                size = get_window_client_size(self.game_hwnd)
+            except Exception:
+                size = None
+            if size is not None:
+                return (size[0] / MOUSE_REF_WIDTH, size[1] / MOUSE_REF_HEIGHT)
+        return (1.0, 1.0)
+
+    def _scale_mouse_delta(self, dx, dy):
+        scale_x, scale_y = self._resolve_mouse_scale()
+        return self._mouse_scaler.scale(dx, dy, scale_x, scale_y)
+
     def _crop_observation(self, frame, metadata):
         if not self.crop_window or not self.game_hwnd:
             return frame, metadata
@@ -217,9 +247,14 @@ class GeneralGameEnv(gym.Env):
         if rect != self._last_crop_rect:
             self._last_crop_rect = rect
             x0, y0, x1, y1 = rect
+            scale_info = ""
+            if self.mouse_scale == "auto":
+                sx = (x1 - x0) / MOUSE_REF_WIDTH
+                sy = (y1 - y0) / MOUSE_REF_HEIGHT
+                scale_info = f", mouse_scale={sx:.3f}x{sy:.3f}"
             print(
                 f"Window crop rect: ({x0}, {y0})-({x1}, {y1}) "
-                f"({x1 - x0}x{y1 - y0} -> 1280x720)",
+                f"({x1 - x0}x{y1 - y0} -> 1280x720{scale_info})",
                 flush=True,
             )
         cropped = crop_frame_to_rect(frame, rect)
@@ -298,6 +333,7 @@ class GeneralGameEnv(gym.Env):
     def reset(self, seed=None, options=None):
         super().reset(seed=seed)
         self._check_stop()
+        self._mouse_scaler.reset()
         self._execute_no_op_action()
         if self.process_name:
             self._attach_game()
@@ -500,9 +536,11 @@ class GeneralGameEnv(gym.Env):
         x, y, wheel = mouse
         self._check_realtime_input()
         if x or y:
-            result = inputs.move_mouse(x, y)
-            if result is False or result is None:
-                raise RuntimeError("Input mouse movement failed")
+            sx, sy = self._scale_mouse_delta(x, y)
+            if sx or sy:
+                result = inputs.move_mouse(sx, sy)
+                if result is False or result is None:
+                    raise RuntimeError("Input mouse movement failed")
         if wheel:
             self._check_realtime_input()
             result = inputs.scroll(clicks=int(wheel))

@@ -18,9 +18,11 @@ sys.path.insert(0, str(ROOT))
 
 from lumine2_client import cli
 from lumine2_client.env.window_crop import (
+    MouseScaler,
     compute_client_crop_rect,
     crop_frame_to_rect,
     get_window_client_crop_rect,
+    parse_mouse_scale,
 )
 from lumine2_client.model.inference import process_frame
 
@@ -67,21 +69,34 @@ class WindowCropAndTimingTests(unittest.TestCase):
         default_args = cli.parse_args([])
         self.assertFalse(default_args.crop_window)
         self.assertEqual(default_args.time_scale, 1.0)
+        self.assertEqual(default_args.mouse_scale, "auto")
 
         custom_args = cli.parse_args([
             "--process-name", "Game.exe",
             "--crop-window",
             "--time-scale", "1.75",
+            "--mouse-scale", "0.5",
         ])
         self.assertTrue(custom_args.crop_window)
         self.assertAlmostEqual(custom_args.time_scale, 1.75)
+        self.assertAlmostEqual(custom_args.mouse_scale, 0.5)
         self.assertEqual(custom_args.process_name, "Game.exe")
+
+        auto_upper = cli.parse_args(["--mouse-scale", "AUTO"])
+        self.assertEqual(auto_upper.mouse_scale, "auto")
 
     def test_cli_rejects_invalid_time_scale(self):
         for bad in ("0", "-0.5", "nan", "inf", "-inf"):
             with self.subTest(time_scale=bad), patch("sys.stderr", new_callable=io.StringIO):
                 with self.assertRaises(SystemExit) as ctx:
                     cli.parse_args(["--time-scale", bad])
+                self.assertEqual(ctx.exception.code, 2)
+
+    def test_cli_rejects_invalid_mouse_scale(self):
+        for bad in ("0", "-0.2", "nan", "inf", "-inf", "abc"):
+            with self.subTest(mouse_scale=bad), patch("sys.stderr", new_callable=io.StringIO):
+                with self.assertRaises(SystemExit) as ctx:
+                    cli.parse_args(["--mouse-scale", bad])
                 self.assertEqual(ctx.exception.code, 2)
 
     def test_compute_client_crop_rect_primary_and_secondary_monitors(self):
@@ -207,6 +222,98 @@ class WindowCropAndTimingTests(unittest.TestCase):
                 with self.subTest(time_scale=bad):
                     with self.assertRaises(ValueError):
                         game_env.GeneralGameEnv(time_scale=bad)
+
+    def test_mouse_scaler_residual_accumulator(self):
+        self.assertEqual(parse_mouse_scale(" Auto "), "auto")
+        self.assertAlmostEqual(parse_mouse_scale("0.5"), 0.5)
+        for bad in (0, -1, True, "abc", float("nan"), float("inf")):
+            with self.assertRaises(ValueError):
+                parse_mouse_scale(bad)
+
+        scaler = MouseScaler()
+        # 1/4 scale: 4 x (1, -1) -> cumulative move (1, -1), zero lost sub-pixel aim
+        moves = [scaler.scale(1, -1, 0.25, 0.25) for _ in range(4)]
+        self.assertEqual((sum(m[0] for m in moves), sum(m[1] for m in moves)), (1, -1))
+        self.assertEqual((scaler.rem_x, scaler.rem_y), (0.0, 0.0))
+
+        # 1280x720 relative to 1920x1080 -> exact 2/3 factor: 3 x (1, 1) -> sum (2, 2)
+        sx, sy = 1280.0 / 1920.0, 720.0 / 1080.0
+        moves_720 = [scaler.scale(1, 1, sx, sy) for _ in range(3)]
+        self.assertEqual((sum(m[0] for m in moves_720), sum(m[1] for m in moves_720)), (2, 2))
+        self.assertAlmostEqual(scaler.rem_x, 0.0, places=9)
+        self.assertAlmostEqual(scaler.rem_y, 0.0, places=9)
+
+        # Zero input preserves residual without emitting movement
+        scaler.scale(1, 0, 0.3, 0.3)
+        rem_before = scaler.rem_x
+        self.assertEqual(scaler.scale(0, 0, 0.3, 0.3), (0, 0))
+        self.assertEqual(scaler.rem_x, rem_before)
+
+        # Reset zeroes residual
+        scaler.reset()
+        self.assertEqual((scaler.rem_x, scaler.rem_y), (0.0, 0.0))
+
+        # 1.0 factor passes through cleanly
+        self.assertEqual(scaler.scale(17, -9, 1.0, 1.0), (17, -9))
+
+    def test_game_env_mouse_scale_auto_and_manual(self):
+        game_env, _ = _import_game_env_and_run()
+        full_frame = np.zeros((1080, 1920, 3), dtype=np.uint8)
+
+        with patch.object(game_env.GeneralGameEnv, "_init_capture", return_value=None), \
+             patch.object(game_env, "enable_dpi_awareness", return_value=True):
+            # 1. No crop_window + auto -> 1.0x passthrough
+            env_full = game_env.GeneralGameEnv(crop_window=False, mouse_scale="auto")
+            self.assertEqual(env_full._resolve_mouse_scale(), (1.0, 1.0))
+            with patch.object(env_full, "_check_realtime_input"), \
+                 patch.object(env_full, "_wait"), \
+                 patch.object(game_env.inputs, "move_mouse", return_value=True) as move_mock:
+                env_full._execute_one_step(((15, -9, 0), []))
+            move_mock.assert_called_once_with(15, -9)
+            env_full.close()
+
+            # 2. crop_window=True (1280x720) + auto -> (1280/1920, 720/1080) with residual accumulation
+            env_crop = game_env.GeneralGameEnv(crop_window=True, mouse_scale="auto")
+            env_crop.game_hwnd = 77
+            env_crop._store_frame(full_frame)
+            with patch.object(game_env, "get_window_client_crop_rect", return_value=(100, 100, 1380, 820)), \
+                 patch.object(env_crop, "refocus_game_window", return_value=False), \
+                 patch.object(env_crop, "_assert_game_focus", return_value=False), \
+                 redirect_stdout(io.StringIO()):
+                env_crop.observe()
+            sx, sy = env_crop._resolve_mouse_scale()
+            self.assertAlmostEqual(sx, 1280.0 / 1920.0)
+            self.assertAlmostEqual(sy, 720.0 / 1080.0)
+
+            sent_crop = []
+            with patch.object(env_crop, "_check_realtime_input"), \
+                 patch.object(env_crop, "_wait"), \
+                 patch.object(game_env.inputs, "move_mouse", side_effect=lambda dx, dy: sent_crop.append((dx, dy)) or True):
+                for _ in range(3):
+                    env_crop._execute_one_step(((1, 1, 0), []))
+            self.assertEqual((sum(x for x, _ in sent_crop), sum(y for _, y in sent_crop)), (2, 2))
+            env_crop.close()
+
+            # 3. Manual --mouse-scale 0.5 overrides auto even with crop_window=True
+            env_manual = game_env.GeneralGameEnv(crop_window=True, mouse_scale=0.5)
+            env_manual._last_crop_rect = (0, 0, 1280, 720)
+            self.assertEqual(env_manual._resolve_mouse_scale(), (0.5, 0.5))
+            sent_manual = []
+            with patch.object(env_manual, "_check_realtime_input"), \
+                 patch.object(env_manual, "_wait"), \
+                 patch.object(game_env.inputs, "move_mouse", side_effect=lambda dx, dy: sent_manual.append((dx, dy)) or True):
+                for _ in range(4):
+                    env_manual._execute_one_step(((1, 0, 0), []))
+            # Two (1, 0) steps hit rem=0.5->round(1.0)=1? Wait: bank rounding in Python round(0.5)==0, then 1.0->1 (exact sum=2).
+            self.assertEqual(sum(x for x, _ in sent_manual), 2)
+            # Sub-pixel steps yielding (0, 0) do not invoke move_mouse
+            self.assertTrue(all(x != 0 or y != 0 for x, y in sent_manual))
+            env_manual.close()
+
+            for bad in (0.0, -0.5, True, "bad", float("nan"), float("inf")):
+                with self.subTest(mouse_scale=bad):
+                    with self.assertRaises(ValueError):
+                        game_env.GeneralGameEnv(mouse_scale=bad)
 
 
 if __name__ == "__main__":

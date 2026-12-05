@@ -174,6 +174,11 @@
       <td valign="top" style="overflow-wrap: anywhere;"><code>1.0</code></td>
     </tr>
     <tr>
+      <td valign="top" style="overflow-wrap: anywhere;"><code>--mouse-scale</code></td>
+      <td valign="top" style="overflow-wrap: anywhere;">鼠标位移量（<code>dx, dy</code>）的缩放倍率，支持 <code>auto</code> 或正数（如 <code>0.5</code>）；<code>auto</code> 在启用 <code>--crop-window</code> 时按 <code>client_<wbr>w/1920</code> 与 <code>client_<wbr>h/1080</code> 自动缩放，否则为 <code>1.0</code>，并通过亚像素残差累加防止微调丢失</td>
+      <td valign="top" style="overflow-wrap: anywhere;"><code>auto</code></td>
+    </tr>
+    <tr>
       <td valign="top" style="overflow-wrap: anywhere;"><code>--max-steps</code></td>
       <td valign="top" style="overflow-wrap: anywhere;">最多推理次数，<code>0</code> 表示持续运行</td>
       <td valign="top" style="overflow-wrap: anywhere;"><code>0</code></td>

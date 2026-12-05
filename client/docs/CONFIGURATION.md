@@ -174,6 +174,11 @@ Key names follow `FORMAT_MAPPING` in `lumine2_client/model/action_protocol.py` a
       <td valign="top" style="overflow-wrap: anywhere;"><code>1.0</code></td>
     </tr>
     <tr>
+      <td valign="top" style="overflow-wrap: anywhere;"><code>--mouse-scale</code></td>
+      <td valign="top" style="overflow-wrap: anywhere;">Scale factor for model mouse deltas (<code>dx, dy</code>), or <code>auto</code> (uses <code>client_<wbr>w/1920</code> and <code>client_<wbr>h/1080</code> with <code>--crop-window</code>, else <code>1.0</code>); preserves sub-pixel precision via a residual accumulator</td>
+      <td valign="top" style="overflow-wrap: anywhere;"><code>auto</code></td>
+    </tr>
+    <tr>
       <td valign="top" style="overflow-wrap: anywhere;"><code>--max-steps</code></td>
       <td valign="top" style="overflow-wrap: anywhere;">Maximum inference steps; 0 runs continuously</td>
       <td valign="top" style="overflow-wrap: anywhere;"><code>0</code></td>
