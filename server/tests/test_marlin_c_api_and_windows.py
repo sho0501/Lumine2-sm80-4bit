@@ -244,7 +244,7 @@ class WindowsCompatTests(unittest.TestCase):
         wf = Path(__file__).resolve().parents[2] / ".github" / "workflows" / "build-marlin-windows.yml"
         self.assertTrue(wf.is_file())
         text = wf.read_text(encoding="utf-8")
-        self.assertIn("windows-latest", text)
+        self.assertIn("windows-2022", text)
         self.assertIn("lumine2_marlin_win64.dll", text)
         self.assertIn("dumpbin /exports", text)
         self.assertIn("build_marlin.py", text)

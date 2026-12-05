@@ -23,7 +23,7 @@ on:
 
 jobs:
   build-marlin-win64:
-    runs-on: windows-latest
+    runs-on: windows-2022
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -53,6 +53,7 @@ jobs:
           python server/sash/kernels/marlin_csrc/build_marlin.py `
             --output dist/lumine2_marlin_win64.dll `
             --arches $arches
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $hash = (Get-FileHash dist/lumine2_marlin_win64.dll -Algorithm SHA256).Hash.ToLower()
           "$hash  lumine2_marlin_win64.dll" | Out-File -Encoding ascii dist/lumine2_marlin_win64.dll.sha256
 
