@@ -549,9 +549,9 @@ MODEL_PATH=/path/to/local/model MAX_LEN=131072 bash start.sh --port 8000
     </tr>
     <tr>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">EMBED_<wbr>TOKENS_<wbr>CPU</code></td>
-      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">bool</td>
-      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">—</td>
-      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">将 embed_<wbr>tokens 保留在锁页 CPU 内存中，仅将查表得到的词向量传回 GPU（ultra-light 检查点默认启用，其余默认 0；可节省约 1.5-2 GB 显存且自动禁用 CUDA 图）。 <em>（高级）</em></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">auto</code> | <code style="white-space: normal; overflow-wrap: anywhere;">0</code> | <code style="white-space: normal; overflow-wrap: anywhere;">1</code> | <code style="white-space: normal; overflow-wrap: anywhere;">false</code> | <code style="white-space: normal; overflow-wrap: anywhere;">true</code> | <code style="white-space: normal; overflow-wrap: anywhere;">off</code> | <code style="white-space: normal; overflow-wrap: anywhere;">on</code> | <code style="white-space: normal; overflow-wrap: anywhere;">no</code> | <code style="white-space: normal; overflow-wrap: anywhere;">yes</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">auto</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">将 embed_<wbr>tokens 保留在锁页 CPU 内存中，仅将查表得到的词向量传回 GPU。auto 在总显存小于 10 GB（如 8 GB GPU）时自动启用 CPU 卸载，在 &gt;= 10 GB 显存 GPU（RTX 4070 /<wbr> L4 /<wbr> A100）上保留在 GPU 并启用 CUDA 图；1/<wbr>0 可强制开启或关闭（CPU 卸载会自动禁用 CUDA 图）。 <em>（高级）</em></td>
     </tr>
     <tr>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">SM90_<wbr>FA3_<wbr>KV</code></td>

@@ -549,9 +549,9 @@ KV cache precision, attention backends and architecture-specific kernel switches
     </tr>
     <tr>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">EMBED_<wbr>TOKENS_<wbr>CPU</code></td>
-      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">bool</td>
-      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">—</td>
-      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">Keep embed_<wbr>tokens in pinned CPU RAM and transfer only looked-up rows to GPU (default: 1 for ultra-light checkpoints, 0 otherwise; saves ~1.5-2 GB VRAM and implies DISABLE_<wbr>CUDA_<wbr>GRAPH=1). <em>(advanced)</em></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">auto</code> | <code style="white-space: normal; overflow-wrap: anywhere;">0</code> | <code style="white-space: normal; overflow-wrap: anywhere;">1</code> | <code style="white-space: normal; overflow-wrap: anywhere;">false</code> | <code style="white-space: normal; overflow-wrap: anywhere;">true</code> | <code style="white-space: normal; overflow-wrap: anywhere;">off</code> | <code style="white-space: normal; overflow-wrap: anywhere;">on</code> | <code style="white-space: normal; overflow-wrap: anywhere;">no</code> | <code style="white-space: normal; overflow-wrap: anywhere;">yes</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">auto</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">Keep embed_<wbr>tokens in pinned CPU RAM and transfer only looked-up rows to GPU. auto offloads when total GPU VRAM &lt; 10 GB (e.g. 8 GB GPUs) and keeps embed_<wbr>tokens on GPU with CUDA graphs enabled on &gt;= 10 GB GPUs (RTX 4070 /<wbr> L4 /<wbr> A100); 1/<wbr>0 forces on/<wbr>off (CPU offload implies DISABLE_<wbr>CUDA_<wbr>GRAPH=1). <em>(advanced)</em></td>
     </tr>
     <tr>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">SM90_<wbr>FA3_<wbr>KV</code></td>

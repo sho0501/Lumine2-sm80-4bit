@@ -22,6 +22,7 @@ from sash.kernels.w4a16_marlin import (
     _select_w4a16_triton_config,
     detect_weight_quant,
     embed_lookup,
+    resolve_embed_tokens_cpu,
     unpack_int4_nk_to_bf16,
 )
 
@@ -210,6 +211,30 @@ class W4A16LinearTests(unittest.TestCase):
         emb = torch.randn((16, 8), dtype=torch.bfloat16)
         ids = torch.tensor([[1, 3, 5]], dtype=torch.long)
         torch.testing.assert_close(embed_lookup(ids, emb), F.embedding(ids, emb))
+
+    def test_resolve_embed_tokens_cpu_auto_and_overrides(self):
+        env = {}
+        config.apply_defaults(env)
+        self.assertEqual(env["EMBED_TOKENS_CPU"], "auto")
+
+        # auto: offload only when total VRAM < 10 GB
+        for low_vram in (8 * 1024**3, 7_600_000_000):
+            self.assertTrue(resolve_embed_tokens_cpu(total_vram_bytes=low_vram, environ=env))
+        for high_vram in (10_000_000_000, 10 * 1024**3, 12 * 1024**3, 24 * 1024**3, 40 * 1024**3):
+            self.assertFalse(resolve_embed_tokens_cpu(total_vram_bytes=high_vram, environ=env))
+
+        # Explicit overrides win regardless of VRAM
+        for truthy in ("1", "true", "on"):
+            self.assertTrue(
+                resolve_embed_tokens_cpu(total_vram_bytes=24 * 1024**3, environ={"EMBED_TOKENS_CPU": truthy})
+            )
+        for falsy in ("0", "false", "off"):
+            self.assertFalse(
+                resolve_embed_tokens_cpu(total_vram_bytes=8 * 1024**3, environ={"EMBED_TOKENS_CPU": falsy})
+            )
+
+        with self.assertRaises(ValueError):
+            resolve_embed_tokens_cpu("invalid", total_vram_bytes=24 * 1024**3)
 
 
 if __name__ == "__main__":

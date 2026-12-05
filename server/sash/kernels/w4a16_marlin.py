@@ -525,6 +525,35 @@ class W8A16Linear:
         return cls(w8, ws, bias=bias, chunk_rows=chunk_rows)
 
 
+EMBED_CPU_AUTO_VRAM_BYTES = 10_000_000_000
+_TRUE_VALUES = {"1", "true", "on", "yes"}
+_FALSE_VALUES = {"0", "false", "off", "no"}
+
+
+def resolve_embed_tokens_cpu(
+    requested: str | bool | None = None,
+    *,
+    total_vram_bytes: int | None = None,
+    environ=None,
+) -> bool:
+    """Resolve whether embed_tokens lives in pinned CPU RAM (auto: <10 GB VRAM)."""
+    if isinstance(requested, bool):
+        return requested
+    raw = config.get_str("EMBED_TOKENS_CPU", environ=environ) if requested is None else str(requested)
+    val = ("auto" if raw is None else str(raw)).strip().lower()
+    if val in _TRUE_VALUES:
+        return True
+    if val in _FALSE_VALUES:
+        return False
+    if val != "auto":
+        raise ValueError(f"EMBED_TOKENS_CPU={raw!r}; use auto, 1, or 0")
+    if total_vram_bytes is None:
+        if not torch.cuda.is_available():
+            return False
+        total_vram_bytes = int(torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory)
+    return int(total_vram_bytes) < EMBED_CPU_AUTO_VRAM_BYTES
+
+
 def embed_lookup(input_ids: torch.Tensor, embed_weight: torch.Tensor) -> torch.Tensor:
     """Lookup token embeddings on GPU or pinned CPU RAM (returning tensor on input_ids.device)."""
     if embed_weight.device.type == "cpu" and input_ids.device.type != "cpu":

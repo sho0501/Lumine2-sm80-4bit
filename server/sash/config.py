@@ -181,11 +181,13 @@ SETTINGS: tuple[Setting, ...] = (
        "Disable ViT/decode/MTP CUDA graph capture and run in eager mode for debugging/validation.",
        "禁用 ViT/解码/MTP 的 CUDA 图捕获，以 Eager 模式运行用于调试与数值验证。",
        advanced=True),
-    _s("EMBED_TOKENS_CPU", "bool", None, HARDWARE,
-       "Keep embed_tokens in pinned CPU RAM and transfer only looked-up rows to GPU "
-       "(default: 1 for ultra-light checkpoints, 0 otherwise; saves ~1.5-2 GB VRAM and implies DISABLE_CUDA_GRAPH=1).",
-       "将 embed_tokens 保留在锁页 CPU 内存中，仅将查表得到的词向量传回 GPU（ultra-light 检查点默认启用，其余默认 0；可节省约 1.5-2 GB 显存且自动禁用 CUDA 图）。",
-       advanced=True),
+    _s("EMBED_TOKENS_CPU", "str", "auto", HARDWARE,
+       "Keep embed_tokens in pinned CPU RAM and transfer only looked-up rows to GPU. "
+       "auto offloads when total GPU VRAM < 10 GB (e.g. 8 GB GPUs) and keeps embed_tokens on GPU "
+       "with CUDA graphs enabled on >= 10 GB GPUs (RTX 4070 / L4 / A100); 1/0 forces on/off (CPU offload implies DISABLE_CUDA_GRAPH=1).",
+       "将 embed_tokens 保留在锁页 CPU 内存中，仅将查表得到的词向量传回 GPU。"
+       "auto 在总显存小于 10 GB（如 8 GB GPU）时自动启用 CPU 卸载，在 >= 10 GB 显存 GPU（RTX 4070 / L4 / A100）上保留在 GPU 并启用 CUDA 图；1/0 可强制开启或关闭（CPU 卸载会自动禁用 CUDA 图）。",
+       advanced=True, choices=("auto", "0", "1", "false", "true", "off", "on", "no", "yes")),
     _s("ATTENTION_BACKEND", "str", None, HARDWARE,
        "Prefill attention: fa3 (Hopper) or fa2. Default: fa3 on SM90, fa2 elsewhere.",
        "预填充注意力后端，可选 fa3（Hopper）或 fa2。默认在 SM90 上使用 fa3，在其他 GPU 上使用 fa2。"),

@@ -67,6 +67,7 @@ from sash.kernels.w4a16_marlin import (
     detect_weight_quant,
     embed_lookup,
     load_quant_config,
+    resolve_embed_tokens_cpu,
 )
 
 MODEL_PATH = config.get_str("MODEL_PATH") or ""
@@ -484,10 +485,7 @@ def _lm_head_linear(x, w):
 
 
 def _should_offload_embed_cpu(qcfg: dict | None = None) -> bool:
-    return config.get_bool(
-        "EMBED_TOKENS_CPU",
-        default=bool((qcfg or {}).get("embed_tokens_cpu_default", False)),
-    )
+    return resolve_embed_tokens_cpu()
 
 
 def _load_embed_weight(sd, prefix="model.language_model.embed_tokens", qcfg: dict | None = None):
@@ -1849,7 +1847,7 @@ class GraphExecutor:
         self.disable_cuda_graph = config.get_bool("DISABLE_CUDA_GRAPH")
         if w.embed.device.type == "cpu" and not self.disable_cuda_graph:
             print(
-                "[engine] EMBED_TOKENS_CPU=1 active -> forcing DISABLE_CUDA_GRAPH=1 "
+                "[engine] EMBED_TOKENS_CPU active -> forcing DISABLE_CUDA_GRAPH=1 "
                 "(CPU embedding lookup runs in eager mode)",
                 flush=True,
             )
