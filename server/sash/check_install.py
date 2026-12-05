@@ -333,8 +333,12 @@ def main():
                 -0x80000000, 0x7FFFFFFF, (4096, 4096 // 8), dtype=torch.int32, device='cuda'
             )
             ws_test = torch.full((4096, 4096 // 128), 0.02, dtype=torch.bfloat16, device='cuda')
-            lin_auto = W4A16MarlinLinear(wp_test, ws_test, group_size=128, backend='auto')
-            lin_triton = W4A16MarlinLinear(wp_test, ws_test, group_size=128, backend='triton')
+            lin_auto = W4A16MarlinLinear(wp_test, ws_test, group_size=128, backend='auto', prefill_fp8=False)
+            lin_fp8_pref = (
+                W4A16MarlinLinear(wp_test, ws_test, group_size=128, backend='auto', prefill_fp8=True)
+                if arch.supports_fp8 and lin_auto.backend == 'marlin'
+                else None
+            )
             for m_smoke in (1, 4, 128, 893):
                 x_test = torch.randn((1, m_smoke, 4096), dtype=torch.bfloat16, device='cuda')
                 y_auto = lin_auto(x_test)
@@ -351,6 +355,13 @@ def main():
                             y_auto.float().flatten(), y_triton_ref.float().flatten(), dim=0
                         ).item()
                         assert cos_m > 0.999, f'Marlin vs Triton parity M={m_smoke} cosine too low: {cos_m}'
+                    if m_smoke == 893 and lin_fp8_pref is not None:
+                        y_fp8 = lin_fp8_pref(x_test)
+                        assert y_fp8.shape == (1, m_smoke, 4096) and torch.isfinite(y_fp8).all()
+                        cos_fp8 = torch.nn.functional.cosine_similarity(
+                            y_fp8.float().flatten(), y_triton_ref.float().flatten(), dim=0
+                        ).item()
+                        assert cos_fp8 > 0.99, f'FP8 prefill vs Triton parity M={m_smoke} cosine too low: {cos_fp8}'
 
             def _bench_fn(fn, m_val):
                 xb = torch.randn((1, m_val, 4096), dtype=torch.bfloat16, device='cuda')
@@ -384,6 +395,10 @@ def main():
                 bench_res['marlin_m893_ms'] = marlin_m893_ms
                 bench_res['marlin_speedup_m1_x'] = round(triton_m1_ms / max(marlin_m1_ms, 1e-6), 2)
                 bench_res['marlin_speedup_m893_x'] = round(triton_m893_ms / max(marlin_m893_ms, 1e-6), 2)
+                if lin_fp8_pref is not None:
+                    fp8_pref_m893_ms = _bench_fn(lin_fp8_pref, 893)
+                    bench_res['fp8_prefill_m893_ms'] = fp8_pref_m893_ms
+                    bench_res['fp8_prefill_vs_marlin_x'] = round(marlin_m893_ms / max(fp8_pref_m893_ms, 1e-6), 2)
             result['w4a16_bench_4096x4096'] = bench_res
             result['w4a16_smoke'] = f'passed (backend={lin_auto.backend}, kind={lin_auto._marlin_kind})'
             if capability == (9, 0) and ATTENTION_BACKEND == 'fa3':

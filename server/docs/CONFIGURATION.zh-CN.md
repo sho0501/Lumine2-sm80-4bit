@@ -560,6 +560,12 @@ MODEL_PATH=/path/to/local/model MAX_LEN=131072 bash start.sh --port 8000
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">加载 8-bit ViT 检查点时视觉线性层的权重格式：auto 在 SM89+ GPU（L4 /<wbr> RTX 4090 /<wbr> H100 /<wbr> 5090）上自动使用硬件 FP8（torch._<wbr>scaled_<wbr>mm），在不支持 FP8 的 &gt;= 14 GB 显存 GPU 上解压为 BF16（cuBLAS），在 &lt;= 12 GB GPU 上保留 INT8 W8A16；fp8、bf16 或 w8a16 可强制指定。 <em>（高级）</em></td>
     </tr>
     <tr>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">W4A16_<wbr>PREFILL_<wbr>FP8</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">auto</code> | <code style="white-space: normal; overflow-wrap: anywhere;">0</code> | <code style="white-space: normal; overflow-wrap: anywhere;">1</code> | <code style="white-space: normal; overflow-wrap: anywhere;">false</code> | <code style="white-space: normal; overflow-wrap: anywhere;">true</code> | <code style="white-space: normal; overflow-wrap: anywhere;">off</code> | <code style="white-space: normal; overflow-wrap: anywhere;">on</code> | <code style="white-space: normal; overflow-wrap: anywhere;">no</code> | <code style="white-space: normal; overflow-wrap: anywhere;">yes</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">auto</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">在支持 FP8 的 GPU 上，为 W4A16 预填充（M &gt;= 64）缓存按通道 FP8 权重并调用 torch._<wbr>scaled_<wbr>mm，同时解码阶段仍保持 Marlin W4A16。auto 在 SM89+ 且总显存 &gt;= 20 GB（如 L4 /<wbr> RTX 4090）时自动启用；1/<wbr>0 强制开启或关闭。 <em>（高级）</em></td>
+    </tr>
+    <tr>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">SM90_<wbr>FA3_<wbr>KV</code></td>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">bool</td>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">1</code></td>

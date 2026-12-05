@@ -195,6 +195,13 @@ SETTINGS: tuple[Setting, ...] = (
        "加载 8-bit ViT 检查点时视觉线性层的权重格式：auto 在 SM89+ GPU（L4 / RTX 4090 / H100 / 5090）上自动使用硬件 FP8（torch._scaled_mm），"
        "在不支持 FP8 的 >= 14 GB 显存 GPU 上解压为 BF16（cuBLAS），在 <= 12 GB GPU 上保留 INT8 W8A16；fp8、bf16 或 w8a16 可强制指定。",
        advanced=True, choices=("auto", "fp8", "bf16", "w8a16")),
+    _s("W4A16_PREFILL_FP8", "str", "auto", HARDWARE,
+       "Use cached per-channel FP8 weights + torch._scaled_mm for W4A16 prefill (M >= 64) on FP8-capable GPUs "
+       "while keeping Marlin W4A16 for decode. auto enables on SM89+ with >= 20 GB VRAM (e.g. L4 / RTX 4090); "
+       "1/0 forces on/off.",
+       "在支持 FP8 的 GPU 上，为 W4A16 预填充（M >= 64）缓存按通道 FP8 权重并调用 torch._scaled_mm，"
+       "同时解码阶段仍保持 Marlin W4A16。auto 在 SM89+ 且总显存 >= 20 GB（如 L4 / RTX 4090）时自动启用；1/0 强制开启或关闭。",
+       advanced=True, choices=("auto", "0", "1", "false", "true", "off", "on", "no", "yes")),
     _s("ATTENTION_BACKEND", "str", None, HARDWARE,
        "Prefill attention: fa3 (Hopper) or fa2. Default: fa3 on SM90, fa2 elsewhere.",
        "预填充注意力后端，可选 fa3（Hopper）或 fa2。默认在 SM90 上使用 fa3，在其他 GPU 上使用 fa2。"),

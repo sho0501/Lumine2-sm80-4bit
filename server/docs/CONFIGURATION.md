@@ -560,6 +560,12 @@ KV cache precision, attention backends and architecture-specific kernel switches
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">ViT linear weights when loading 8-bit ViT checkpoints: auto uses hardware FP8 (torch._<wbr>scaled_<wbr>mm) on SM89+ (L4 /<wbr> RTX 4090 /<wbr> H100 /<wbr> 5090), BF16 (cuBLAS) on non-FP8 &gt;= 14 GB GPUs, and INT8 W8A16 on &lt;= 12 GB GPUs; fp8, bf16, or w8a16 forces the mode. <em>(advanced)</em></td>
     </tr>
     <tr>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">W4A16_<wbr>PREFILL_<wbr>FP8</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">auto</code> | <code style="white-space: normal; overflow-wrap: anywhere;">0</code> | <code style="white-space: normal; overflow-wrap: anywhere;">1</code> | <code style="white-space: normal; overflow-wrap: anywhere;">false</code> | <code style="white-space: normal; overflow-wrap: anywhere;">true</code> | <code style="white-space: normal; overflow-wrap: anywhere;">off</code> | <code style="white-space: normal; overflow-wrap: anywhere;">on</code> | <code style="white-space: normal; overflow-wrap: anywhere;">no</code> | <code style="white-space: normal; overflow-wrap: anywhere;">yes</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">auto</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">Use cached per-channel FP8 weights + torch._<wbr>scaled_<wbr>mm for W4A16 prefill (M &gt;= 64) on FP8-capable GPUs while keeping Marlin W4A16 for decode. auto enables on SM89+ with &gt;= 20 GB VRAM (e.g. L4 /<wbr> RTX 4090); 1/<wbr>0 forces on/<wbr>off. <em>(advanced)</em></td>
+    </tr>
+    <tr>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">SM90_<wbr>FA3_<wbr>KV</code></td>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">bool</td>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">1</code></td>

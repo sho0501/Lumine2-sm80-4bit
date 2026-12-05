@@ -2531,6 +2531,11 @@ async def health():
                 if (getattr(_ex_w, "weight_quant", None) == "w4a16" and getattr(_ex_w, "layers", None))
                 else None
             ),
+            "w4a16_prefill_fp8": (
+                bool(getattr(_ex_w.layers[0].gateup_w4, "_prefill_fp8_w", None) is not None)
+                if (getattr(_ex_w, "weight_quant", None) == "w4a16" and getattr(_ex_w, "layers", None))
+                else None
+            ),
             "vit_weight_dtype": (
                 (
                     "fp8"

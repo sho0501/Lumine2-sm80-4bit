@@ -66,6 +66,7 @@ from sash.kernels.w4a16_marlin import (
     dequantize_int8_weight,
     detect_weight_quant,
     embed_lookup,
+    fused_rms_norm_gated_bf16,
     load_quant_config,
     resolve_embed_tokens_cpu,
     resolve_vit_weight_dtype,
@@ -596,6 +597,12 @@ def _load_weights_w4a16(path, sd):
     ).contiguous()
     w.mtp.down_bf16 = t(mp + "layers.0.mlp.down_proj.weight")
     w.mtp.norm = t(mp + "norm.weight")
+    if _ARCH_PROFILE.supports_fp8:
+        w.mtp.fc_fp8, w.mtp.fc_s = fp8_quant_w(w.mtp.fc_bf16)
+        w.mtp.qkv_fp8, w.mtp.qkv_s = fp8_quant_w(w.mtp.qkv_bf16)
+    else:
+        w.mtp.fc_fp8 = w.mtp.fc_s = None
+        w.mtp.qkv_fp8 = w.mtp.qkv_s = None
 
     vp = "model.visual."
     if any(k.startswith(vp) for k in sd):
@@ -679,9 +686,12 @@ def _load_weights_w4a16(path, sd):
         )
     else:
         vit_q = "none"
+    prefill_fp8 = bool(
+        w.layers and getattr(w.layers[0].gateup_w4, "_prefill_fp8_w", None) is not None
+    )
     print(
         f"[load_weights] W4A16 checkpoint loaded (group_size={group_size}, backend={backend_desc}, "
-        f"vit={vit_q}, embed_dev={w.embed.device.type})",
+        f"prefill_fp8={prefill_fp8}, vit={vit_q}, embed_dev={w.embed.device.type})",
         flush=True,
     )
     del sd; gc.collect()
@@ -988,10 +998,7 @@ def _layer_prefill_step(x, prev_down, prev_sa, prev_sb, lw, ex, i, rope_cos, rop
 
 def _rms_norm_gated_bf16(out: torch.Tensor, z: torch.Tensor, w: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
     """Per-head RMSNorm(out) * w * silu(z) in BF16 for W4A16/SM80+ GDN prefill."""
-    x = out.float()
-    rms_inv = torch.rsqrt(x.pow(2).mean(dim=-1, keepdim=True) + eps)
-    normed = (x * rms_inv).to(DTYPE) * w.to(DTYPE)
-    return normed * F.silu(z.float()).to(DTYPE)
+    return fused_rms_norm_gated_bf16(out, z, w, eps=eps)
 
 
 def _prof_event(ex):
@@ -1177,7 +1184,7 @@ def _populate_mtp_prefill_chunk(ex, e_tail, x_tail, rc_tail, rs_tail, max_tokens
         [gemma_rms_norm(e_in, mtp.pre_fc_norm_e), gemma_rms_norm(h_in, mtp.pre_fc_norm_h)],
         dim=-1,
     )
-    if getattr(w, "weight_quant", "fp8") == "w4a16":
+    if getattr(w, "weight_quant", "fp8") == "w4a16" and getattr(mtp, "fc_fp8", None) is None:
         h_fc = F.linear(cat, mtp.fc_bf16)
         h_n1 = gemma_rms_norm(h_fc, mtp.norm1)
         qkv = F.linear(h_n1, mtp.qkv_bf16)

@@ -22,13 +22,17 @@ from sash.kernels.w4a16_marlin import (
     W4A16MarlinLinear,
     W8A16Linear,
     _dequant_cublas_w4a16,
+    _fp8_quant_tensor_pad16,
     _probe_external_marlin,
     _select_w4a16_triton_config,
     detect_weight_quant,
     embed_lookup,
+    fp8_quant_w_tensor_1d,
+    fused_rms_norm_gated_bf16,
     marlin_permute_scales,
     resolve_embed_tokens_cpu,
     resolve_vit_weight_dtype,
+    resolve_w4a16_prefill_fp8,
     unpack_int4_nk_to_bf16,
     unpack_int4_nk_to_bf16_fast,
 )
@@ -347,6 +351,43 @@ class W4A16LinearTests(unittest.TestCase):
                 self.assertIs(ops, pkg)
         finally:
             _probe_external_marlin.cache_clear()
+
+    def test_resolve_w4a16_prefill_fp8_and_helpers(self):
+        env = {}
+        config.apply_defaults(env)
+        self.assertEqual(env["W4A16_PREFILL_FP8"], "auto")
+        self.assertTrue(
+            resolve_w4a16_prefill_fp8(total_vram_bytes=22 * 1024**3, supports_fp8=True, environ=env)
+        )
+        self.assertFalse(
+            resolve_w4a16_prefill_fp8(total_vram_bytes=16 * 1024**3, supports_fp8=True, environ=env)
+        )
+        self.assertFalse(
+            resolve_w4a16_prefill_fp8(total_vram_bytes=24 * 1024**3, supports_fp8=False, environ=env)
+        )
+        self.assertFalse(
+            resolve_w4a16_prefill_fp8(total_vram_bytes=24 * 1024**3, supports_fp8=True, environ={"W4A16_PREFILL_FP8": "0"})
+        )
+        self.assertTrue(
+            resolve_w4a16_prefill_fp8(total_vram_bytes=12 * 1024**3, supports_fp8=True, environ={"W4A16_PREFILL_FP8": "1"})
+        )
+
+        # CPU reference parity for fused_rms_norm_gated_bf16 and rowwise FP8 helpers
+        torch.manual_seed(3)
+        o = torch.randn((5, 4, 16), dtype=torch.bfloat16)
+        z = torch.randn((5, 4, 16), dtype=torch.bfloat16)
+        nw = torch.randn((16,), dtype=torch.bfloat16)
+        got = fused_rms_norm_gated_bf16(o, z, nw)
+        ref = ((o.float() * torch.rsqrt(o.float().pow(2).mean(-1, keepdim=True) + 1e-6)).to(torch.bfloat16) * nw) * F.silu(z.float()).to(torch.bfloat16)
+        torch.testing.assert_close(got, ref, rtol=0, atol=0)
+
+        x2d = torch.randn((19, 32), dtype=torch.bfloat16)
+        xq, xs = _fp8_quant_tensor_pad16(x2d)
+        self.assertEqual(tuple(xq.shape), (32, 32))
+        self.assertEqual(tuple(xs.shape), (1,))
+        wq, ws = fp8_quant_w_tensor_1d(torch.randn((64, 32), dtype=torch.bfloat16))
+        self.assertEqual(tuple(wq.shape), (64, 32))
+        self.assertEqual(tuple(ws.shape), (1,))
 
 
 if __name__ == "__main__":
