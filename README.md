@@ -2,7 +2,7 @@
 
 <p align="center">
   <a href="https://github.com/LumineResearch/Lumine2"><img src="https://img.shields.io/badge/Upstream-LumineResearch%2FLumine2-0077ff?style=for-the-badge" alt="Upstream"></a>
-  <a href="https://huggingface.co/sho0501/Lumine2-EN-W4A16"><img src="https://img.shields.io/badge/4--bit_Model-sho0501%2FLumine2--EN--W4A16-ff9d00?style=for-the-badge&logo=huggingface&logoColor=white" alt="4-bit Model"></a>
+  <a href="https://huggingface.co/sho0501/Lumine2-EN-4bit-W4A16"><img src="https://img.shields.io/badge/4--bit_Model-sho0501%2FLumine2--EN--W4A16-ff9d00?style=for-the-badge&logo=huggingface&logoColor=white" alt="4-bit Model"></a>
   <a href="https://huggingface.co/LumineResearch/Lumine2-EN"><img src="https://img.shields.io/badge/Base_Model-Lumine2--EN-ffd21e?style=for-the-badge&logo=huggingface&logoColor=white" alt="Base Model"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-green?style=for-the-badge" alt="License"></a>
 </p>
@@ -15,7 +15,7 @@ This repository is an **SM80+ & 4-bit (W4A16) fork** of [LumineResearch/Lumine2]
 
 ## Verified Benchmark Comparison (720p Real-Time Loop)
 
-Measured with [`sho0501/Lumine2-EN-W4A16`](https://huggingface.co/sho0501/Lumine2-EN-W4A16) (`ultra-light` W4A16 checkpoint, `KV_CACHE_DTYPE=fp8`):
+Measured with [`sho0501/Lumine2-EN-4bit-W4A16`](https://huggingface.co/sho0501/Lumine2-EN-4bit-W4A16) (`ultra-light` W4A16 checkpoint, `KV_CACHE_DTYPE=fp8`):
 
 | Configuration | Platform / Build | Warm Avg Latency | Decode / Notes | Peak VRAM |
 |---|---|---:|---|---:|
@@ -39,7 +39,7 @@ Measured with [`sho0501/Lumine2-EN-W4A16`](https://huggingface.co/sho0501/Lumine
 
 ## Quick Start (End-to-End Server + Client)
 
-Pre-quantized 4-bit checkpoint: **[`sho0501/Lumine2-EN-W4A16`](https://huggingface.co/sho0501/Lumine2-EN-W4A16)** (~6.1 GB total weights on disk).
+Pre-quantized 4-bit checkpoint: **[`sho0501/Lumine2-EN-4bit-W4A16`](https://huggingface.co/sho0501/Lumine2-EN-4bit-W4A16)** (~6.1 GB total weights on disk).
 
 ### Step 1: Start Server on Native Windows (Shortest — 3 Lines)
 
@@ -54,7 +54,7 @@ start_windows.bat
 What `start_windows.bat` does automatically:
 1. Creates `.venv` (Python 3.11) via `uv` and syncs CUDA 12.6 + `triton-windows` dependencies.
 2. Downloads the prebuilt C-ABI Marlin kernel (`lumine2_marlin_win64.dll` + SHA-256 verification) from GitHub Releases without needing login or `gh`.
-3. Downloads [`sho0501/Lumine2-EN-W4A16`](https://huggingface.co/sho0501/Lumine2-EN-W4A16) and starts the server at `http://127.0.0.1:8000` with `MAX_LEN=16384`, `KV_CACHE_DTYPE=fp8`, and `W4A16_PREFILL_FP8=auto` (`streaming` 1-layer FP8 scratch on 12 GB GPUs).
+3. Downloads [`sho0501/Lumine2-EN-4bit-W4A16`](https://huggingface.co/sho0501/Lumine2-EN-4bit-W4A16) and starts the server at `http://127.0.0.1:8000` with `MAX_LEN=16384`, `KV_CACHE_DTYPE=fp8`, and `W4A16_PREFILL_FP8=auto` (`streaming` 1-layer FP8 scratch on 12 GB GPUs).
 
 > **Co-running a game on a 12 GB GPU?** Set `EMBED_TOKENS_CPU=1` before launching to drop Peak VRAM from **11.0 GB** to **~9.0 GB**:
 > ```bat
@@ -66,16 +66,16 @@ What `start_windows.bat` does automatically:
 <summary>Alternative Server Setups: Google Colab (L4/A100), Local Linux/WSL2, and Quantizing Base Weights</summary>
 
 #### Google Colab (L4 / A100)
-Open and run [`colab/test_lumine2_sm80_colab.ipynb`](colab/test_lumine2_sm80_colab.ipynb): installs Python 3.12 via `uv` + prebuilt wheels, downloads `sho0501/Lumine2-EN-W4A16`, launches `server/start.sh`, verifies `/health`, and optionally opens a `cloudflared` tunnel.
+Open and run [`colab/test_lumine2_sm80_colab.ipynb`](colab/test_lumine2_sm80_colab.ipynb): installs Python 3.12 via `uv` + prebuilt wheels, downloads `sho0501/Lumine2-EN-4bit-W4A16`, launches `server/start.sh`, verifies `/health`, and optionally opens a `cloudflared` tunnel.
 
 #### Local Linux / WSL2 (RTX 30 / 40 / A100)
 ```bash
 git clone https://github.com/sho0501/Lumine2-sm80-4bit.git
 cd Lumine2-sm80-4bit
-hf download sho0501/Lumine2-EN-W4A16 --local-dir ~/models/Lumine2-EN-W4A16
+hf download sho0501/Lumine2-EN-4bit-W4A16 --local-dir ~/models/Lumine2-EN-4bit-W4A16
 python colab/install_sm80_deps.py --server-dir server --venv-dir server/.venv --python-version 3.12 --wheel-cache-dir ""
 cd server
-MODEL_PATH=~/models/Lumine2-EN-W4A16 KV_CACHE_DTYPE=fp8 MAX_LEN=32768 bash start.sh --port 8000 --idle-reset-secs 3600
+MODEL_PATH=~/models/Lumine2-EN-4bit-W4A16 KV_CACHE_DTYPE=fp8 MAX_LEN=32768 bash start.sh --port 8000 --idle-reset-secs 3600
 ```
 
 #### Quantize Base Weights Yourself (Colab)

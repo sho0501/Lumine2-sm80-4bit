@@ -55,7 +55,7 @@ rem When co-running a game on 12 GB GPUs, run: set EMBED_TOKENS_CPU=1 (reduces V
 if not defined HF_HUB_DISABLE_XET set "HF_HUB_DISABLE_XET=1"
 if not defined KV_CACHE_DTYPE set "KV_CACHE_DTYPE=fp8"
 if not defined MAX_LEN set "MAX_LEN=16384"
-if not defined MODEL_PATH set "MODEL_PATH=sho0501/Lumine2-EN-W4A16"
+if not defined MODEL_PATH set "MODEL_PATH=sho0501/Lumine2-EN-4bit-W4A16"
 
 rem Fastest settings (vision-token pruning + STC-Cacher), applied only
 rem when the variable is not already set in the environment:

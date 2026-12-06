@@ -26,5 +26,5 @@ def resolve_model_path(model_spec: str | None) -> str:
         print(f"[model_resolve] Downloading {raw} via Hugging Face Hub (HF_HUB_DISABLE_XET=1) ...", flush=True)
         return str(Path(snapshot_download(repo_id=raw)).resolve())
     raise FileNotFoundError(
-        f"MODEL_PATH={raw!r} is neither an existing directory nor a valid Hugging Face repo ID (e.g. sho0501/Lumine2-EN-W4A16)"
+        f"MODEL_PATH={raw!r} is neither an existing directory nor a valid Hugging Face repo ID (e.g. sho0501/Lumine2-EN-4bit-W4A16)"
     )

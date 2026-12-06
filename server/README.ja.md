@@ -9,7 +9,7 @@ Qwen3.5-9B をベースとした Lumine 2 向けのリアルタイム推論エ�
 
 **動作要件:**
 - **上流 FP8 版:** Linux / WSL2 · Python 3.13 · CUDA 13.0 / 13.3 · NVIDIA RTX 5090 (SM120) / H100 (SM90)
-- **本フォーク（SM80+ / W4A16 対応）:** Linux / WSL2 / Google Colab · Python 3.11–3.13 · CUDA 12.4–13.3 · NVIDIA A100 (SM80) / RTX 30 シリーズ (SM86) / L4・RTX 40 シリーズ (SM89)。[`requirements-sm80.txt`](requirements-sm80.txt) および事前 4-bit 量子化モデル [`sho0501/Lumine2-EN-W4A16`](https://huggingface.co/sho0501/Lumine2-EN-W4A16) を使用します（`WEIGHT_QUANT=auto|w4a16`）。
+- **本フォーク（SM80+ / W4A16 対応）:** Linux / WSL2 / Google Colab · Python 3.11–3.13 · CUDA 12.4–13.3 · NVIDIA A100 (SM80) / RTX 30 シリーズ (SM86) / L4・RTX 40 シリーズ (SM89)。[`requirements-sm80.txt`](requirements-sm80.txt) および事前 4-bit 量子化モデル [`sho0501/Lumine2-EN-4bit-W4A16`](https://huggingface.co/sho0501/Lumine2-EN-4bit-W4A16) を使用します（`WEIGHT_QUANT=auto|w4a16`）。
 
 <details>
 <summary>構成ガイド: ローカル WSL2 または独立 Linux サーバー</summary>
@@ -54,7 +54,7 @@ Server の高速推論は PyTorch / CUDA、FlashAttention、Triton、および�
 リポジトリルートで [`colab/install_sm80_deps.py`](../colab/install_sm80_deps.py) を実行し、`server/.venv`（Python 3.12 + CUDA 12.8 + `sgl-kernel` Marlin + `flash-attn`）を構築します：
 
 ```bash
-hf download sho0501/Lumine2-EN-W4A16 --local-dir ~/models/Lumine2-EN-W4A16
+hf download sho0501/Lumine2-EN-4bit-W4A16 --local-dir ~/models/Lumine2-EN-4bit-W4A16
 python colab/install_sm80_deps.py --server-dir server --venv-dir server/.venv --python-version 3.12 --wheel-cache-dir ""
 ```
 
@@ -76,7 +76,7 @@ SM80+ / W4A16 環境（例: L4 / RTX 4090 で FP8 KV キャッシュを使う場
 
 ```bash
 cd server
-MODEL_PATH=~/models/Lumine2-EN-W4A16 KV_CACHE_DTYPE=fp8 MAX_LEN=32768 bash start.sh --port 8000 --idle-reset-secs 3600
+MODEL_PATH=~/models/Lumine2-EN-4bit-W4A16 KV_CACHE_DTYPE=fp8 MAX_LEN=32768 bash start.sh --port 8000 --idle-reset-secs 3600
 ```
 
 `Uvicorn running on ...:8000` が表示されたら、そのままターミナルを開いた状態にします（インストール時にモデルパスを保存済みの場合は `bash start.sh --idle-reset-secs 3600` のみで起動できます）。

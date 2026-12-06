@@ -91,7 +91,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "--model", "--model-path", dest="model_path", default=None,
-        help="Local model directory or Hugging Face repo ID (e.g. sho0501/Lumine2-EN-W4A16); overrides MODEL_PATH",
+        help="Local model directory or Hugging Face repo ID (e.g. sho0501/Lumine2-EN-4bit-W4A16); overrides MODEL_PATH",
     )
     parser.add_argument("--host",            default="0.0.0.0")
     parser.add_argument("--port",            type=int, default=8000)

@@ -2,7 +2,7 @@
 
 <p align="center">
   <a href="https://github.com/LumineResearch/Lumine2"><img src="https://img.shields.io/badge/Upstream-LumineResearch%2FLumine2-0077ff?style=for-the-badge" alt="Upstream"></a>
-  <a href="https://huggingface.co/sho0501/Lumine2-EN-W4A16"><img src="https://img.shields.io/badge/4--bit_Model-sho0501%2FLumine2--EN--W4A16-ff9d00?style=for-the-badge&logo=huggingface&logoColor=white" alt="4-bit Model"></a>
+  <a href="https://huggingface.co/sho0501/Lumine2-EN-4bit-W4A16"><img src="https://img.shields.io/badge/4--bit_Model-sho0501%2FLumine2--EN--W4A16-ff9d00?style=for-the-badge&logo=huggingface&logoColor=white" alt="4-bit Model"></a>
   <a href="https://huggingface.co/LumineResearch/Lumine2-EN"><img src="https://img.shields.io/badge/Base_Model-Lumine2--EN-ffd21e?style=for-the-badge&logo=huggingface&logoColor=white" alt="Base Model"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-green?style=for-the-badge" alt="License"></a>
 </p>
@@ -15,7 +15,7 @@
 
 ## 実測ベンチマーク比較（720p 連続推論ループ）
 
-事前量子化モデル [`sho0501/Lumine2-EN-W4A16`](https://huggingface.co/sho0501/Lumine2-EN-W4A16)（`ultra-light` W4A16、`KV_CACHE_DTYPE=fp8`）での実測値：
+事前量子化モデル [`sho0501/Lumine2-EN-4bit-W4A16`](https://huggingface.co/sho0501/Lumine2-EN-4bit-W4A16)（`ultra-light` W4A16、`KV_CACHE_DTYPE=fp8`）での実測値：
 
 | 環境・構成 | OS / ビルド要件 | Warm Avg 遅延 | Decode / 内訳・精度 | Peak VRAM |
 |---|---|---:|---|---:|
@@ -39,7 +39,7 @@
 
 ## クイックスタート（サーバー＋クライアント一気通貫ガイド）
 
-事前量子化済み 4-bit チェックポイント：**[`sho0501/Lumine2-EN-W4A16`](https://huggingface.co/sho0501/Lumine2-EN-W4A16)**（ディスク容量 約 6.1 GB、再量子化不要）
+事前量子化済み 4-bit チェックポイント：**[`sho0501/Lumine2-EN-4bit-W4A16`](https://huggingface.co/sho0501/Lumine2-EN-4bit-W4A16)**（ディスク容量 約 6.1 GB、再量子化不要）
 
 ### 1. サーバー最短手順（Native Windows — 3 行で起動）
 
@@ -54,7 +54,7 @@ start_windows.bat
 `start_windows.bat` が以下を自動で行います：
 1. `uv` で Python 3.11 仮想環境（`.venv`）と CUDA 12.6 + `triton-windows` 依存関係を構築。
 2. ビルド済み C-ABI Marlin カーネル（`lumine2_marlin_win64.dll`）を GitHub Releases からログイン不要で自動ダウンロード＆SHA-256 検証。
-3. [`sho0501/Lumine2-EN-W4A16`](https://huggingface.co/sho0501/Lumine2-EN-W4A16) を自動取得し、`MAX_LEN=16384`・`KV_CACHE_DTYPE=fp8`・Streaming 1-Layer FP8 Prefill（`W4A16_PREFILL_FP8=auto`）で `http://127.0.0.1:8000` に起動。
+3. [`sho0501/Lumine2-EN-4bit-W4A16`](https://huggingface.co/sho0501/Lumine2-EN-4bit-W4A16) を自動取得し、`MAX_LEN=16384`・`KV_CACHE_DTYPE=fp8`・Streaming 1-Layer FP8 Prefill（`W4A16_PREFILL_FP8=auto`）で `http://127.0.0.1:8000` に起動。
 
 > **12 GB GPU でゲームと同時起動する場合:** 起動前に `EMBED_TOKENS_CPU=1` を指定すると Peak VRAM を **11.0 GB → 約 9.0 GB** に抑えられます：
 > ```bat
@@ -72,10 +72,10 @@ start_windows.bat
 ```bash
 git clone https://github.com/sho0501/Lumine2-sm80-4bit.git
 cd Lumine2-sm80-4bit
-hf download sho0501/Lumine2-EN-W4A16 --local-dir ~/models/Lumine2-EN-W4A16
+hf download sho0501/Lumine2-EN-4bit-W4A16 --local-dir ~/models/Lumine2-EN-4bit-W4A16
 python colab/install_sm80_deps.py --server-dir server --venv-dir server/.venv --python-version 3.12 --wheel-cache-dir ""
 cd server
-MODEL_PATH=~/models/Lumine2-EN-W4A16 KV_CACHE_DTYPE=fp8 MAX_LEN=32768 bash start.sh --port 8000 --idle-reset-secs 3600
+MODEL_PATH=~/models/Lumine2-EN-4bit-W4A16 KV_CACHE_DTYPE=fp8 MAX_LEN=32768 bash start.sh --port 8000 --idle-reset-secs 3600
 ```
 
 #### 元モデルから 4-bit 量子化を行う場合（Colab）

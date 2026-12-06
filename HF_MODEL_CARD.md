@@ -2,6 +2,7 @@
 license: apache-2.0
 base_model:
 - LumineResearch/Lumine2-EN
+base_model_relation: quantized
 datasets:
 - LumineResearch/Lumine2-data
 pipeline_tag: image-text-to-text
@@ -17,7 +18,7 @@ tags:
 - windows
 ---
 
-# Lumine2-EN-W4A16 (SM80+ / Native Windows 4-bit Checkpoint)
+# Lumine2-EN-4bit-W4A16 — 4-bit W4A16 for 12GB VRAM (RTX 4070 / 3060), Native Windows (No Build)
 
 Pre-quantized **4-bit W4A16 (`ultra-light`)** checkpoint of [LumineResearch/Lumine2-EN](https://huggingface.co/LumineResearch/Lumine2-EN) (~6.1 GB total weights on disk), built for real-time game-playing inference on **NVIDIA Ampere / Ada GPUs** (RTX 30 / 40 series, Colab L4, A100) including **Native Windows without Visual Studio or CUDA Toolkit compilation**.
 

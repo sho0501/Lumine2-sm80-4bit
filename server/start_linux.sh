@@ -5,7 +5,7 @@
 #
 # Environment:
 #   MODEL_PATH   Local checkpoint directory.  If unset, the checkpoint is
-#                downloaded from MODEL_REPO (default sho0501/Lumine2-EN-W4A16)
+#                downloaded from MODEL_REPO (default sho0501/Lumine2-EN-4bit-W4A16)
 #                into ./models/<repo-name> via uv-run huggingface_hub.
 #   DRY_RUN=1    Print the resolved environment and the launch command,
 #                then exit without creating the venv, downloading the
@@ -25,7 +25,7 @@ set -euo pipefail
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 cd "$SCRIPT_DIR"
 
-MODEL_REPO="${MODEL_REPO:-sho0501/Lumine2-EN-W4A16}"
+MODEL_REPO="${MODEL_REPO:-sho0501/Lumine2-EN-4bit-W4A16}"
 export VISION_PRUNE_KEEP_RATIO="${VISION_PRUNE_KEEP_RATIO:-0.50}"
 export VISION_PRUNE_SINK_ALPHA="${VISION_PRUNE_SINK_ALPHA:-0.15}"
 export STC_CACHER_ENABLE="${STC_CACHER_ENABLE:-1}"

@@ -9,7 +9,7 @@
 
 **运行环境：**
 - **上游 FP8：** Linux / WSL2 · Python 3.13 · CUDA 13.0 / 13.3 · NVIDIA RTX 5090（SM120）/ H100（SM90）。
-- **本分支（SM80+ / W4A16）：** Linux / WSL2 / Google Colab · Python 3.11–3.13 · CUDA 12.4–13.3 · NVIDIA A100（SM80）/ RTX 30 系（SM86）/ L4 与 RTX 40 系（SM89），通过 [`requirements-sm80.txt`](requirements-sm80.txt) 及预量化 4-bit 权重 [`sho0501/Lumine2-EN-W4A16`](https://huggingface.co/sho0501/Lumine2-EN-W4A16) 运行（`WEIGHT_QUANT=auto|w4a16`）。
+- **本分支（SM80+ / W4A16）：** Linux / WSL2 / Google Colab · Python 3.11–3.13 · CUDA 12.4–13.3 · NVIDIA A100（SM80）/ RTX 30 系（SM86）/ L4 与 RTX 40 系（SM89），通过 [`requirements-sm80.txt`](requirements-sm80.txt) 及预量化 4-bit 权重 [`sho0501/Lumine2-EN-4bit-W4A16`](https://huggingface.co/sho0501/Lumine2-EN-4bit-W4A16) 运行（`WEIGHT_QUANT=auto|w4a16`）。
 
 <details>
 <summary>部署说明：同机 WSL2 与独立 Linux 服务器</summary>

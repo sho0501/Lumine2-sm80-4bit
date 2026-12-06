@@ -2,7 +2,7 @@
 
 <p align="center">
   <a href="https://github.com/LumineResearch/Lumine2"><img src="https://img.shields.io/badge/Upstream-LumineResearch%2FLumine2-0077ff?style=for-the-badge" alt="上游仓库"></a>
-  <a href="https://huggingface.co/sho0501/Lumine2-EN-W4A16"><img src="https://img.shields.io/badge/4--bit_Model-sho0501%2FLumine2--EN--W4A16-ff9d00?style=for-the-badge&logo=huggingface&logoColor=white" alt="4-bit 模型权重"></a>
+  <a href="https://huggingface.co/sho0501/Lumine2-EN-4bit-W4A16"><img src="https://img.shields.io/badge/4--bit_Model-sho0501%2FLumine2--EN--W4A16-ff9d00?style=for-the-badge&logo=huggingface&logoColor=white" alt="4-bit 模型权重"></a>
   <a href="https://huggingface.co/LumineResearch/Lumine2-EN"><img src="https://img.shields.io/badge/Base_Model-Lumine2--EN-ffd21e?style=for-the-badge&logo=huggingface&logoColor=white" alt="基础模型"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-green?style=for-the-badge" alt="开源协议"></a>
 </p>
@@ -26,7 +26,7 @@
 
 ## 实测性能基准（NVIDIA L4 / SM89 / 720p / `KV_CACHE_DTYPE=fp8`）
 
-使用 [`sho0501/Lumine2-EN-W4A16`](https://huggingface.co/sho0501/Lumine2-EN-W4A16)（`ultra-light` 权重）在 NVIDIA L4（22.49 GB 显存）上执行 20 步 720p 连续推理的实测结果：
+使用 [`sho0501/Lumine2-EN-4bit-W4A16`](https://huggingface.co/sho0501/Lumine2-EN-4bit-W4A16)（`ultra-light` 权重）在 NVIDIA L4（22.49 GB 显存）上执行 20 步 720p 连续推理的实测结果：
 
 - **Warm Avg 延迟：** **366.74 ms**（Step 2–8: `342.4–355.0 ms` | **P50:** `368.34 ms` | **P95:** `389.28 ms` | **GPU Wall:** `352.54 ms`）
 - **分阶段耗时：** `vit` **73.52 ms** + `llm_prefill` **197.21 ms** + `decode` **81.81 ms**（MTP `accept_rate`: **0.97**）
@@ -53,13 +53,13 @@
 
 ## 快速开始
 
-已转换好的 4-bit `ultra-light` 模型权重：**[`sho0501/Lumine2-EN-W4A16`](https://huggingface.co/sho0501/Lumine2-EN-W4A16)**（磁盘占用约 6.1 GB，可直接运行，无需重新量化）。
+已转换好的 4-bit `ultra-light` 模型权重：**[`sho0501/Lumine2-EN-4bit-W4A16`](https://huggingface.co/sho0501/Lumine2-EN-4bit-W4A16)**（磁盘占用约 6.1 GB，可直接运行，无需重新量化）。
 
 ### 方式 A：Google Colab（L4 / A100）
 
 打开并按顺序运行英文版 Colab 笔记本 [`colab/test_lumine2_sm80_colab.ipynb`](colab/test_lumine2_sm80_colab.ipynb)：
 1. 通过 `uv` 自动创建 Python 3.12 虚拟环境（`/content/Lumine2/server/.venv`），安装 `libnuma1` 与预编译 `causal-conv1d` / `flash-attn` / `sgl-kernel` wheel（支持 Google Drive 缓存）。
-2. 默认从 Hugging Face Hub 下载 [`sho0501/Lumine2-EN-W4A16`](https://huggingface.co/sho0501/Lumine2-EN-W4A16)。
+2. 默认从 Hugging Face Hub 下载 [`sho0501/Lumine2-EN-4bit-W4A16`](https://huggingface.co/sho0501/Lumine2-EN-4bit-W4A16)。
 3. 在 `.venv` 中执行 `sash.check_install --smoke`，使用默认 `KV_CACHE_DTYPE=fp8`、`W4A16_BACKEND=auto`、`EMBED_TOKENS_CPU=auto` 启动 `server/start.sh` 并检查 `/health`，随后运行 20 步 720p 连续推理测试。
 4. 可选启动 `cloudflared` 隧道暴露 `8000` 端口，供 Windows 端 `client/run.py` 直接连接游玩。
 
@@ -70,14 +70,14 @@ git clone https://github.com/sho0501/Lumine2-sm80-4bit.git
 cd Lumine2-sm80-4bit
 
 # 下载已量化的 4-bit ultra-light 权重
-hf download sho0501/Lumine2-EN-W4A16 --local-dir ~/models/Lumine2-EN-W4A16
+hf download sho0501/Lumine2-EN-4bit-W4A16 --local-dir ~/models/Lumine2-EN-4bit-W4A16
 
 # 使用 uv 在 server/.venv 中创建 Python 3.12 环境并快速安装依赖（含 libnuma1）
 python colab/install_sm80_deps.py --server-dir server --venv-dir server/.venv --python-version 3.12 --wheel-cache-dir ""
 
 # 启动服务（L4 / RTX 4090 推荐开启 KV_CACHE_DTYPE=fp8；小于 10 GB 显存 GPU 自动 CPU 卸载）
 cd server
-MODEL_PATH=~/models/Lumine2-EN-W4A16 KV_CACHE_DTYPE=fp8 MAX_LEN=32768 bash start.sh --port 8000 --idle-reset-secs 3600
+MODEL_PATH=~/models/Lumine2-EN-4bit-W4A16 KV_CACHE_DTYPE=fp8 MAX_LEN=32768 bash start.sh --port 8000 --idle-reset-secs 3600
 ```
 
 ### 方式 C：从基础模型重新执行 4-bit 量化（Colab）

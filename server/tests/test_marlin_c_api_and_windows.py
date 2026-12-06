@@ -366,9 +366,9 @@ class WindowsCompatTests(unittest.TestCase):
             env.pop("HF_HUB_DISABLE_XET", None)
             with mock.patch.dict(os.environ, env, clear=True), \
                  mock.patch.dict(sys.modules, {"huggingface_hub": fake_hf}):
-                resolved = model_resolve.resolve_model_path("sho0501/Lumine2-EN-W4A16")
+                resolved = model_resolve.resolve_model_path("sho0501/Lumine2-EN-4bit-W4A16")
                 self.assertEqual(os.environ.get("HF_HUB_DISABLE_XET"), "1")
-            self.assertEqual(calls, ["sho0501/Lumine2-EN-W4A16"])
+            self.assertEqual(calls, ["sho0501/Lumine2-EN-4bit-W4A16"])
             self.assertEqual(resolved, str(Path(td).resolve()))
 
     def test_start_windows_bat_ascii_crlf_and_uv_flow(self):
@@ -386,7 +386,7 @@ class WindowsCompatTests(unittest.TestCase):
         self.assertIn("EMBED_TOKENS_CPU=1", text)
         self.assertIn("curl.exe", text)
         self.assertIn("releases/latest/download/lumine2_marlin_win64.dll", text)
-        self.assertIn("sho0501/Lumine2-EN-W4A16", text)
+        self.assertIn("sho0501/Lumine2-EN-4bit-W4A16", text)
         self.assertIn("lumine2_marlin_win64.dll", text)
 
     def test_triton_jit_kernels_have_no_del_statements(self):
