@@ -52,6 +52,15 @@ class SM75ArchProfileTests(unittest.TestCase):
         self.assertEqual(backend.kv_dtype_name, "fp16")
 
 
+class DenseLinearLabelTests(unittest.TestCase):
+    def test_backend_label_follows_weight_dtype(self):
+        from sash.kernels.w4a16_marlin import BF16Linear
+        w16 = torch.zeros(4, 8, dtype=torch.float16)
+        wbf = torch.zeros(4, 8, dtype=torch.bfloat16)
+        self.assertEqual(BF16Linear(w16).backend, "fp16")
+        self.assertEqual(BF16Linear(wbf).backend, "bf16")
+
+
 class GdnPreprocessDtypeTests(unittest.TestCase):
     def setUp(self):
         try:

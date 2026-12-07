@@ -234,6 +234,84 @@ if _HAS_TRITON:
         )
 
 
+if _HAS_TRITON:
+    @triton.jit
+    def _w4a16_gemv_kernel(
+        X_ptr, W_ptr, S_ptr, Out_ptr,
+        M, N, K,
+        stride_xm, stride_xk,
+        stride_wn, stride_wk,
+        stride_sn, stride_sk,
+        GROUP_SIZE: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+        MAX_M: tl.constexpr,
+        STAGES: tl.constexpr,
+    ):
+        """W4A16 GEMV for small M (decode): one program per output row.
+
+        Threads map along K so packed-weight loads coalesce; the K loop is
+        software-pipelined (num_stages) which is what makes this fast on
+        pre-Ampere parts — measured on a T4 at ~170 GB/s for M=1 and
+        ~70-90 GB/s for M=4, versus ~10 GB/s for the GEMM-shaped kernel
+        whose tl.dot lowers to emulated BF16 math on SM75 (Triton emits
+        no tensor-core MMA there).  Dequantisation and accumulation are
+        FP32; activations keep their native dtype (FP16 on SM75).
+        """
+        row = tl.program_id(0)
+        acc = tl.zeros((MAX_M,), dtype=tl.float32)
+        shifts = (tl.arange(0, 8) * 4)
+        for k0 in tl.range(0, K, BLOCK_K, num_stages=STAGES):
+            offs_k = k0 + tl.arange(0, BLOCK_K)
+            k_mask = offs_k < K
+            offs_p = k0 // 8 + tl.arange(0, BLOCK_K // 8)
+            p_mask = (k0 + tl.arange(0, BLOCK_K // 8) * 8) < K
+            packed = tl.load(
+                W_ptr + row * stride_wn + offs_p * stride_wk,
+                mask=p_mask, other=0)
+            grp = (offs_p * 8) // GROUP_SIZE
+            sc = tl.load(
+                S_ptr + row * stride_sn + grp * stride_sk,
+                mask=p_mask, other=0.0).to(tl.float32)
+            nib = (packed[:, None] >> shifts[None, :]) & 0xF
+            w = tl.reshape((nib - 8).to(tl.float32) * sc[:, None], (BLOCK_K,))
+            offs_m = tl.arange(0, MAX_M)
+            x = tl.load(
+                X_ptr + offs_m[:, None] * stride_xm + offs_k[None, :] * stride_xk,
+                mask=(offs_m[:, None] < M) & k_mask[None, :], other=0.0)
+            acc += tl.sum(w[None, :] * x.to(tl.float32), axis=1)
+        tl.store(Out_ptr + tl.arange(0, MAX_M) * N + row, acc,
+                 mask=tl.arange(0, MAX_M) < M)
+
+
+def _triton_w4a16_gemv(
+    x: torch.Tensor,
+    w_packed: torch.Tensor,
+    w_scale: torch.Tensor,
+    group_size: int,
+) -> torch.Tensor:
+    """Small-M (decode) W4A16 via the row-per-program GEMV kernel; x is [M, K]."""
+    M, K = x.shape
+    N = w_packed.shape[0]
+    out = torch.empty((M, N), dtype=x.dtype, device=x.device)
+    if M == 1:
+        block_k, num_stages = 512, 3
+    else:
+        block_k, num_stages = 256, 4
+    _w4a16_gemv_kernel[(N,)](
+        x, w_packed, w_scale, out,
+        M, N, K,
+        x.stride(0), x.stride(1),
+        w_packed.stride(0), w_packed.stride(1),
+        w_scale.stride(0), w_scale.stride(1),
+        GROUP_SIZE=group_size,
+        BLOCK_K=block_k,
+        MAX_M=M,
+        STAGES=num_stages,
+        num_warps=2,
+    )
+    return out
+
+
 def _select_w4a16_triton_config(
     m: int,
     n: int,
@@ -272,6 +350,12 @@ def _triton_w4a16_gemm(
     assert w_packed.shape[1] * 8 == K, f"K mismatch: x has {K}, w_packed has {w_packed.shape[1] * 8}"
     assert group_size in (32, 64, 128), f"Unsupported group_size={group_size}"
     assert K % group_size == 0
+
+    if M <= 4 and x.is_cuda and group_size in (32, 64, 128):
+        from sash.kernels.arch_profile import get_device_capability_cached, is_pre_ampere
+        if is_pre_ampere(get_device_capability_cached(x.device)):
+            return _triton_w4a16_gemv(x2d, w_packed, w_scale,
+                                      group_size).reshape(*orig_shape[:-1], N)
 
     out = torch.empty((M, N), dtype=x.dtype, device=x.device)
     block_m, block_n, block_k, num_warps, num_stages = _select_w4a16_triton_config(M, N, group_size)
@@ -1350,7 +1434,9 @@ class BF16Linear:
         self.weight = weight
         self.bias = bias
         self.out_features, self.in_features = weight.shape
-        self.backend = "bf16"
+        # Report the actual element type: on pre-Ampere hardware these
+        # dense weights are FP16, elsewhere BF16.
+        self.backend = "fp16" if weight.dtype == torch.float16 else "bf16"
 
     def __call__(self, x: torch.Tensor) -> torch.Tensor:
         return F.linear(x, self.weight, self.bias)
@@ -1473,23 +1559,42 @@ def resolve_vit_weight_dtype(
     supports_fp8: bool | None = None,
     environ=None,
 ) -> str:
-    """Resolve effective ViT linear weight mode ('fp8', 'bf16', or 'w8a16') for 8-bit ViT checkpoints."""
+    """Resolve effective ViT linear weight mode ('fp8', 'bf16', 'fp16', or 'w8a16').
+
+    The dense 16-bit mode is reported as 'fp16' on pre-Ampere hardware,
+    where the compute dtype (and therefore the dequantised ViT weights)
+    is FP16, and as 'bf16' elsewhere; both select the same dense path in
+    the loader, only the element type differs (it follows DTYPE).
+    """
     req = config.get_str("VIT_WEIGHT_DTYPE", environ=environ) if requested is None else str(requested)
     val = ("auto" if req is None else str(req)).strip().lower()
-    if val in ("bf16", "w8a16"):
+    pre_ampere = False
+    if torch.cuda.is_available():
+        try:
+            from sash.kernels.arch_profile import (
+                get_device_capability_cached,
+                is_pre_ampere,
+            )
+            pre_ampere = is_pre_ampere(get_device_capability_cached())
+        except Exception:
+            pre_ampere = False
+    dense = "fp16" if pre_ampere else "bf16"
+    if val in ("bf16", "fp16"):
+        return dense
+    if val == "w8a16":
         return val
     fp8_ok = _hw_supports_fp8() if supports_fp8 is None else bool(supports_fp8)
     if val == "fp8":
-        return "fp8" if fp8_ok else "bf16"
+        return "fp8" if fp8_ok else dense
     if val != "auto":
-        raise ValueError(f"VIT_WEIGHT_DTYPE={req!r}; use one of auto, fp8, bf16, w8a16")
+        raise ValueError(f"VIT_WEIGHT_DTYPE={req!r}; use one of auto, fp8, bf16, fp16, w8a16")
     if fp8_ok:
         return "fp8"
     if total_vram_bytes is None:
         if not torch.cuda.is_available():
             return "w8a16"
         total_vram_bytes = int(torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory)
-    return "bf16" if int(total_vram_bytes) >= VIT_BF16_AUTO_VRAM_BYTES else "w8a16"
+    return dense if int(total_vram_bytes) >= VIT_BF16_AUTO_VRAM_BYTES else "w8a16"
 
 
 W4A16_PREFILL_FP8_AUTO_VRAM_BYTES = 20_000_000_000

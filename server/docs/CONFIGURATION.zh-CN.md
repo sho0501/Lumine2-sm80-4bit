@@ -561,7 +561,7 @@ MODEL_PATH=/path/to/local/model MAX_LEN=131072 bash start.sh --port 8000
     </tr>
     <tr>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">VIT_<wbr>WEIGHT_<wbr>DTYPE</code></td>
-      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">auto</code> | <code style="white-space: normal; overflow-wrap: anywhere;">fp8</code> | <code style="white-space: normal; overflow-wrap: anywhere;">bf16</code> | <code style="white-space: normal; overflow-wrap: anywhere;">w8a16</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">auto</code> | <code style="white-space: normal; overflow-wrap: anywhere;">fp8</code> | <code style="white-space: normal; overflow-wrap: anywhere;">bf16</code> | <code style="white-space: normal; overflow-wrap: anywhere;">fp16</code> | <code style="white-space: normal; overflow-wrap: anywhere;">w8a16</code></td>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">auto</code></td>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">加载 8-bit ViT 检查点时视觉线性层的权重格式：auto 在 SM89+ GPU（L4 /<wbr> RTX 4090 /<wbr> H100 /<wbr> 5090）上自动使用硬件 FP8（torch._<wbr>scaled_<wbr>mm），在不支持 FP8 的 &gt;= 14 GB 显存 GPU 上解压为 BF16（cuBLAS），在 &lt;= 12 GB GPU 上保留 INT8 W8A16；fp8、bf16 或 w8a16 可强制指定。 <em>（高级）</em></td>
     </tr>

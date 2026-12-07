@@ -161,7 +161,7 @@ $env:MODEL_API_URL="http://127.0.0.1:8000/v1/chat/completions"
 - **W4A16**：Marlin は SM80+ 必須のため、Decode は Triton W4A16 Split-K GEMV、Prefill は INT4→FP16 を層ごとのスクラッチへ展開して cuBLAS（`W4A16_BACKEND` は auto で `triton` に解決）。
 - **Attention**：SDPA（`EFFICIENT_ATTENTION`）＋ CUDA グラフ安全な Triton Split-K KV Attention。**KV キャッシュ**は `KV_CACHE_DTYPE=fp16` が既定（`auto` のままにしてください）で、`MAX_LEN=16384` でも 16 GB に余裕で収まります。
 - CUDA 版 `causal_conv1d`（SM80+ ビルド）はポータブルな PyTorch フォールバックへ切替。`fla` の Triton Gated DeltaNet カーネルは FP16 のまま動作します。
-- 視覚圧縮＋STC-Cacher もそのまま使えます。Modal 実機 T4（16 GB）で検証済み：`/health` OK、720p／480p とも Action Grammar 10/10、Prefill ロジットに NaN/Inf なし、ピーク VRAM 約12.4〜12.9 GB（Prune+STC ON/OFF）。T4 では 1 アクションステップ約2.5〜3.5 秒で、リアルタイム用途ではなく動作確認・試用向けです。
+- 視覚圧縮＋STC-Cacher もそのまま使えます。Modal 実機 T4（16 GB）で検証済み：`/health` OK（`vit=fp16`）、720p／480p とも Action Grammar 10/10、Prefill ロジットに NaN/Inf なし、ピーク VRAM 約13.2〜13.7 GB（Prune+STC ON/OFF、文法ヘッド用の FP16 密コピー約0.8 GB を含む）。Decode は行-per-program の専用 GEMV カーネル（T4 実測 M=1 で約170 GB/s、M=4 で約70〜90 GB/s。GEMM 形状カーネルは SM75 で `tl.dot` がエミュレーションになり約10 GB/s だった）で、1 アクションステップ約1.0〜2.0 秒（decode 約0.45 秒）。リアルタイム用途ではなく動作確認・試用向けです。
 
 ---
 

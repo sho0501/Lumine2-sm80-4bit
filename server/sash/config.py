@@ -194,11 +194,11 @@ SETTINGS: tuple[Setting, ...] = (
        advanced=True, choices=("auto", "0", "1", "false", "true", "off", "on", "no", "yes")),
     _s("VIT_WEIGHT_DTYPE", "str", "auto", HARDWARE,
        "ViT linear weights when loading 8-bit ViT checkpoints: auto uses hardware FP8 (torch._scaled_mm) on SM89+ "
-       "(L4 / RTX 4090 / H100 / 5090), BF16 (cuBLAS) on non-FP8 >= 14 GB GPUs, and INT8 W8A16 on <= 12 GB GPUs; "
-       "fp8, bf16, or w8a16 forces the mode.",
+       "(L4 / RTX 4090 / H100 / 5090), dense 16-bit (cuBLAS; FP16 on SM75, BF16 elsewhere) on non-FP8 >= 14 GB GPUs, and INT8 W8A16 on <= 12 GB GPUs; "
+       "fp8, bf16, fp16, or w8a16 forces the mode (bf16/fp16 both select the dense path in the compute dtype).",
        "加载 8-bit ViT 检查点时视觉线性层的权重格式：auto 在 SM89+ GPU（L4 / RTX 4090 / H100 / 5090）上自动使用硬件 FP8（torch._scaled_mm），"
        "在不支持 FP8 的 >= 14 GB 显存 GPU 上解压为 BF16（cuBLAS），在 <= 12 GB GPU 上保留 INT8 W8A16；fp8、bf16 或 w8a16 可强制指定。",
-       advanced=True, choices=("auto", "fp8", "bf16", "w8a16")),
+       advanced=True, choices=("auto", "fp8", "bf16", "fp16", "w8a16")),
     _s("W4A16_PREFILL_FP8", "str", "auto", HARDWARE,
        "Use FP8 Tensor Core GEMMs (torch._scaled_mm) for W4A16 prefill while keeping Marlin W4A16 for decode. "
        "auto enables resident cached per-tensor FP8 weights on SM89+ with >= 20 GB VRAM (e.g. L4 / RTX 4090) "

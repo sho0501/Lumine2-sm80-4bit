@@ -561,9 +561,9 @@ KV cache precision, attention backends and architecture-specific kernel switches
     </tr>
     <tr>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">VIT_<wbr>WEIGHT_<wbr>DTYPE</code></td>
-      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">auto</code> | <code style="white-space: normal; overflow-wrap: anywhere;">fp8</code> | <code style="white-space: normal; overflow-wrap: anywhere;">bf16</code> | <code style="white-space: normal; overflow-wrap: anywhere;">w8a16</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">auto</code> | <code style="white-space: normal; overflow-wrap: anywhere;">fp8</code> | <code style="white-space: normal; overflow-wrap: anywhere;">bf16</code> | <code style="white-space: normal; overflow-wrap: anywhere;">fp16</code> | <code style="white-space: normal; overflow-wrap: anywhere;">w8a16</code></td>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">auto</code></td>
-      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">ViT linear weights when loading 8-bit ViT checkpoints: auto uses hardware FP8 (torch._<wbr>scaled_<wbr>mm) on SM89+ (L4 /<wbr> RTX 4090 /<wbr> H100 /<wbr> 5090), BF16 (cuBLAS) on non-FP8 &gt;= 14 GB GPUs, and INT8 W8A16 on &lt;= 12 GB GPUs; fp8, bf16, or w8a16 forces the mode. <em>(advanced)</em></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">ViT linear weights when loading 8-bit ViT checkpoints: auto uses hardware FP8 (torch._<wbr>scaled_<wbr>mm) on SM89+ (L4 /<wbr> RTX 4090 /<wbr> H100 /<wbr> 5090), dense 16-bit (cuBLAS; FP16 on SM75, BF16 elsewhere) on non-FP8 &gt;= 14 GB GPUs, and INT8 W8A16 on &lt;= 12 GB GPUs; fp8, bf16, fp16, or w8a16 forces the mode (bf16/<wbr>fp16 both select the dense path in the compute dtype). <em>(advanced)</em></td>
     </tr>
     <tr>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">W4A16_<wbr>PREFILL_<wbr>FP8</code></td>

@@ -262,9 +262,15 @@ def _project_head_fp16_torch(hidden, full_head, short_w, short_ids, full):
         capturing = torch.cuda.is_current_stream_capturing()
     except Exception:
         capturing = False
+    dense = None
+    if w_int8 is not None:
+        dense = _dense_head_fp16(full_head, w_int8, w_scale, capturing)
     if not capturing:
         # Eager path: only compute the side the phase actually needs.
         if bool(full):
+            if dense is not None:
+                return (x16 @ dense.t()).float().reshape(
+                    *hidden.shape[:-1], vocab)
             return _full_head_logits_fp16(x16, full_head, w_int8, w_scale,
                                           vocab).reshape(
                                               *hidden.shape[:-1], vocab)
@@ -273,14 +279,42 @@ def _project_head_fp16_torch(hidden, full_head, short_w, short_ids, full):
         out[:, short_ids] = (x16 @ short_w.to(x16.dtype).t()).float()
         return out.reshape(*hidden.shape[:-1], vocab)
     # Graph capture: no host sync on `full`; compute both sides and select
-    # on-device (the full side is chunked, see _full_head_logits_fp16).
+    # on-device.  With the cached dense head the full side is one GEMM;
+    # without it (never warmed) fall back to the chunked dequantisation.
     out = torch.full((rows, vocab), -1.0e30,
                      dtype=torch.float32, device=x16.device)
     out[:, short_ids] = (x16 @ short_w.to(x16.dtype).t()).float()
-    full_logits = _full_head_logits_fp16(x16, full_head, w_int8, w_scale,
-                                         vocab)
+    if dense is not None:
+        full_logits = (x16 @ dense.t()).float()
+    else:
+        full_logits = _full_head_logits_fp16(x16, full_head, w_int8, w_scale,
+                                             vocab)
     out = torch.where(full, full_logits, out)
     return out.reshape(*hidden.shape[:-1], vocab)
+
+
+def _dense_head_fp16(full_head, w_int8, w_scale, capturing):
+    """Persistent FP16 dequantisation of the W8 lm_head, cached on the
+    head object.  The chunked path re-dequantises ~390 MB of int8 weights
+    on every call; inside the captured decode graph that cost ~50 ms per
+    replay in elementwise copy/multiply kernels.  The dense copy is
+    ~780 MB (built chunk-wise) and turns later projections into a single
+    cuBLAS GEMM.  Returns None while capturing if not built yet; engine
+    warmup projects eagerly before capture, so the cache exists by then.
+    """
+    dense = getattr(full_head, "_fp16_dense_cache", None)
+    if dense is not None:
+        return dense
+    if capturing:
+        return None
+    vocab = int(w_int8.shape[0])
+    dense = torch.empty((vocab, int(w_int8.shape[1])),
+                        dtype=torch.float16, device=w_int8.device)
+    for s in range(0, vocab, 16384):
+        e = min(s + 16384, vocab)
+        dense[s:e] = w_int8[s:e].to(torch.float16) * w_scale[s:e]
+    full_head._fp16_dense_cache = dense
+    return dense
 
 
 def _full_head_logits_fp16(x16, full_head, w_int8, w_scale, vocab):

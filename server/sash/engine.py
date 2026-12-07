@@ -695,7 +695,7 @@ def _load_weights_w4a16(path, sd):
 
         def _vit_lin(prefix, bias=None):
             if f"{prefix}.weight_int8" in sd:
-                if vit_dtype == "bf16":
+                if vit_dtype in ("bf16", "fp16"):
                     return BF16Linear(_vit_bf16_weight(prefix), bias=bias)
                 return W8A16Linear.from_safetensors(sd, prefix, DEVICE, bias=bias)
             return BF16Linear(t(f"{prefix}.weight"), bias=bias)

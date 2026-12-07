@@ -172,10 +172,14 @@ needed, and SM80+ behaviour is unchanged:
   portable PyTorch fallback; `fla`'s Triton Gated DeltaNet kernels run
   as-is in FP16.
 - Vision pruning + STC-Cacher work unchanged. Verified on a Modal T4
-  (16 GB): `/health` OK, 720p/480p action grammar 10/10, no NaN/Inf in
-  prefill logits, peak VRAM ~12.4–12.9 GB (Prune+STC ON/OFF). Expect
-  roughly 2.5–3.5 s per action step on a T4 — correct and usable for
-  trying the model, not real-time.
+  (16 GB): `/health` OK (`vit=fp16`), 720p/480p action grammar 10/10, no
+  NaN/Inf in prefill logits, peak VRAM ~13.2–13.7 GB (Prune+STC ON/OFF;
+  includes a ~0.8 GB dense FP16 copy of the lm_head used by the grammar
+  projection). Decode uses a dedicated row-per-program Split-K-free
+  GEMV kernel (~170 GB/s at M=1, ~70–90 GB/s at M=4 on a T4, versus
+  ~10 GB/s for the GEMM-shaped kernel whose `tl.dot` is emulated on
+  SM75): expect roughly 1.0–2.0 s per action step on a T4 (decode
+  ~0.45 s) — usable for trying the model, not real-time.
 
 ---
 
