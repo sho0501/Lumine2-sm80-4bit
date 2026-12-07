@@ -510,7 +510,7 @@ MODEL_PATH=/path/to/local/model MAX_LEN=131072 bash start.sh --port 8000
   <tbody>
     <tr>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">KV_<wbr>CACHE_<wbr>DTYPE</code></td>
-      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">auto</code> | <code style="white-space: normal; overflow-wrap: anywhere;">fp8</code> | <code style="white-space: normal; overflow-wrap: anywhere;">bf16</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">auto</code> | <code style="white-space: normal; overflow-wrap: anywhere;">fp8</code> | <code style="white-space: normal; overflow-wrap: anywhere;">bf16</code> | <code style="white-space: normal; overflow-wrap: anywhere;">fp16</code></td>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">auto</code></td>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">注意力层 KV 缓存的数据类型。auto 在 SM90/<wbr>SM120 上默认 fp8，在 SM80/<wbr>SM86/<wbr>SM89 上默认安全的 bf16；fp8 在不支持硬件 FP8 的 SM80/<wbr>SM86 上自动回退到 bf16，在 SM89+ 上启用分页 FP8。</td>
     </tr>

@@ -153,6 +153,18 @@ $env:MODEL_API_URL="http://127.0.0.1:8000/v1/chat/completions"
 
 ---
 
+## SM75 / Turing 対応（Google Colab T4 16 GB・RTX 20 シリーズ）
+
+コンピュートケイパビリティ 8.0 未満の GPU（Turing：T4、RTX 2060〜2080 Ti）は自動検出され、専用のフォールバック構成に切り替わります。フラグは不要で、SM80+ の挙動は変わりません。
+
+- **計算は FP16**（Turing には BF16 テンソルコアがないため）。RMSNorm・Softmax・Gated DeltaNet のリダクションは FP32 累積を維持します。
+- **W4A16**：Marlin は SM80+ 必須のため、Decode は Triton W4A16 Split-K GEMV、Prefill は INT4→FP16 を層ごとのスクラッチへ展開して cuBLAS（`W4A16_BACKEND` は auto で `triton` に解決）。
+- **Attention**：SDPA（`EFFICIENT_ATTENTION`）＋ CUDA グラフ安全な Triton Split-K KV Attention。**KV キャッシュ**は `KV_CACHE_DTYPE=fp16` が既定（`auto` のままにしてください）で、`MAX_LEN=16384` でも 16 GB に余裕で収まります。
+- CUDA 版 `causal_conv1d`（SM80+ ビルド）はポータブルな PyTorch フォールバックへ切替。`fla` の Triton Gated DeltaNet カーネルは FP16 のまま動作します。
+- 視覚圧縮＋STC-Cacher もそのまま使えます。Modal 実機 T4（16 GB）で検証済み：`/health` OK、720p／480p とも Action Grammar 10/10、Prefill ロジットに NaN/Inf なし、ピーク VRAM 約12.4〜12.9 GB（Prune+STC ON/OFF）。T4 では 1 アクションステップ約2.5〜3.5 秒で、リアルタイム用途ではなく動作確認・試用向けです。
+
+---
+
 ## 視覚トークン圧縮＋STC-Cacher（最速設定・ランチャーではデフォルト ON）
 
 エンジン本体ではデフォルト OFF の、環境変数で切り替えられる2つの最適化です（起動スクリプトが有効化します）。

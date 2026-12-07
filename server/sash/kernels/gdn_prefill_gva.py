@@ -34,20 +34,22 @@ def _preprocess_gva(
     d = tl.arange(0, D)
     q = tl.load(Q + batch * tl.cast(QS0, tl.int64) + token * QS1 + hk * QS2 + d * QS3).to(tl.float32)
     q_inv = tl.rsqrt(tl.sum(q * q) + EPS)
-    tl.store(QO + (row * HK + hk) * D + d, (q * q_inv).to(tl.bfloat16))
+    # Stores cast to the output pointer dtype (BF16 on SM80+, FP16 on
+    # pre-Ampere); the normalisation itself is FP32 in both cases.
+    tl.store(QO + (row * HK + hk) * D + d, q * q_inv)
     k = tl.load(K + batch * tl.cast(KS0, tl.int64) + token * KS1 + hk * KS2 + d * KS3).to(tl.float32)
     k_inv = tl.rsqrt(tl.sum(k * k) + EPS)
-    tl.store(KO + (row * HK + hk) * D + d, (k * k_inv).to(tl.bfloat16))
+    tl.store(KO + (row * HK + hk) * D + d, k * k_inv)
     for offset in tl.static_range(RATIO):
         hv = hk * RATIO + offset
         b_f = tl.load(B + batch * tl.cast(BS0, tl.int64) + token * BS1 + hv * BS2).to(tl.float32)
-        tl.store(BETA + row * HV + hv, (1.0 / (1.0 + tl.exp(-b_f))).to(tl.bfloat16))
+        tl.store(BETA + row * HV + hv, 1.0 / (1.0 + tl.exp(-b_f)))
         a_f = tl.load(A + batch * tl.cast(AS0, tl.int64) + token * AS1 + hv * AS2).to(tl.float32)
         alog_f = tl.load(ALOG + hv * ALS).to(tl.float32)
         dt_f = tl.load(DT + hv * DTS).to(tl.float32)
         x = a_f + dt_f
         sp = tl.where(x > 20.0, x, tl.log(1.0 + tl.exp(x)))
-        tl.store(G + row * HV + hv, (-tl.exp(alog_f) * sp).to(tl.bfloat16))
+        tl.store(G + row * HV + hv, -tl.exp(alog_f) * sp)
 
 
 def validate_inputs(q, k, b, a, A_log, dt, ratio, eps):
@@ -64,8 +66,8 @@ def validate_inputs(q, k, b, a, A_log, dt, ratio, eps):
         raise ValueError("a/b must have [B,T,H_KEY*ratio] shapes")
     if A_log.shape != (hv,) or dt.shape != (hv,):
         raise ValueError("A_log/dt must have [H_VAL] shapes")
-    if q.dtype != torch.bfloat16 or k.dtype != torch.bfloat16:
-        raise ValueError("This prefill path preserves the existing BF16 Q/K rounding")
+    if q.dtype not in (torch.bfloat16, torch.float16) or k.dtype != q.dtype:
+        raise ValueError("This prefill path preserves the existing BF16/FP16 Q/K rounding")
     if any(t.device != q.device for t in (k, b, a, A_log, dt)):
         raise ValueError("All preprocessing inputs must use the same device")
     if not math.isfinite(eps) or eps < 0:
@@ -75,9 +77,9 @@ def validate_inputs(q, k, b, a, A_log, dt, ratio, eps):
 
 def gdn_prefill_preprocess_gva(q, k, b, a, A_log, dt, ratio=2, eps=1e-6):
     batch, length, hk, hv, dim = validate_inputs(q, k, b, a, A_log, dt, ratio, eps)
-    qo = torch.empty((batch, length, hk, dim), dtype=torch.bfloat16, device=q.device)
+    qo = torch.empty((batch, length, hk, dim), dtype=q.dtype, device=q.device)
     ko = torch.empty_like(qo)
-    g = torch.empty((batch, length, hv), dtype=torch.bfloat16, device=q.device)
+    g = torch.empty((batch, length, hv), dtype=q.dtype, device=q.device)
     beta = torch.empty_like(g)
     _preprocess_gva[(batch * length, hk)](
         q, k, b, a, A_log, dt, qo, ko, g, beta,

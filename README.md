@@ -154,6 +154,31 @@ Stop the agent immediately at any time with **Ctrl+F12** or **Ctrl+C**.
 
 ---
 
+## SM75 / Turing Support (Google Colab T4 16 GB, RTX 20 Series)
+
+GPUs with compute capability below 8.0 (Turing: T4, RTX 2060–2080 Ti) are
+detected automatically and switch to a dedicated fallback stack — no flags
+needed, and SM80+ behaviour is unchanged:
+
+- **FP16 compute** instead of BF16 (Turing has no BF16 tensor cores), with
+  FP32 accumulation kept in RMSNorm / softmax / Gated DeltaNet reductions.
+- **W4A16**: Marlin requires SM80+, so decode uses the Triton W4A16
+  Split-K GEMV and prefill dequantizes INT4→FP16 into a per-layer scratch
+  for cuBLAS (`W4A16_BACKEND` auto-resolves to `triton`).
+- **Attention**: SDPA (`EFFICIENT_ATTENTION`) plus the CUDA-graph-safe
+  Triton Split-K KV attention; **KV cache** defaults to `KV_CACHE_DTYPE=fp16`
+  (leave it on `auto`), so `MAX_LEN=16384` fits in 16 GB with room to spare.
+- The CUDA `causal_conv1d` extension (SM80+ build) is replaced by the
+  portable PyTorch fallback; `fla`'s Triton Gated DeltaNet kernels run
+  as-is in FP16.
+- Vision pruning + STC-Cacher work unchanged. Verified on a Modal T4
+  (16 GB): `/health` OK, 720p/480p action grammar 10/10, no NaN/Inf in
+  prefill logits, peak VRAM ~12.4–12.9 GB (Prune+STC ON/OFF). Expect
+  roughly 2.5–3.5 s per action step on a T4 — correct and usable for
+  trying the model, not real-time.
+
+---
+
 ## Vision-Token Pruning + STC-Cacher (Fastest Settings, Default ON in Launchers)
 
 Two complementary, environment-switchable optimizations (both default OFF in

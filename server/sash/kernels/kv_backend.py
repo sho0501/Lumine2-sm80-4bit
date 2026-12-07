@@ -379,6 +379,13 @@ class ContigBF16Backend(KVCacheBackend):
     kind = "contig_bf16"
     kv_dtype_name = "bf16"
 
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        # On pre-Ampere (SM75) the activation dtype is FP16, so the cache
+        # tensors allocated from self.dtype are FP16 too; report honestly.
+        if self.dtype == torch.float16:
+            self.kv_dtype_name = "fp16"
+
     def alloc(self, max_seq_len: int, device) -> list[torch.Tensor]:
         self.max_seq_len = max_seq_len
         shape = (1, max_seq_len, self.kv_heads, self.head_dim)
@@ -446,7 +453,7 @@ class ContigBF16Backend(KVCacheBackend):
             vc[:, :n].copy_(v_saved)
 
 
-KV_CACHE_DTYPES = ("auto", "fp8", "bf16")
+KV_CACHE_DTYPES = ("auto", "fp8", "bf16", "fp16")
 
 
 def resolve_kv_cache_dtype(arch: ArchProfile, requested: str | None = "auto") -> str:
@@ -472,9 +479,9 @@ def make_kv_backend(
     arch: ArchProfile, q_heads: int, kv_heads: int, head_dim: int, dtype: torch.dtype,
     kv_cache_dtype: str = "auto",
 ) -> KVCacheBackend:
-    """FP8 picks the architecture's FP8 layout; bf16 uses ContigBF16Backend everywhere."""
+    """FP8 picks the architecture's FP8 layout; bf16/fp16 use ContigBF16Backend everywhere."""
     resolved = resolve_kv_cache_dtype(arch, kv_cache_dtype)
-    if resolved == "bf16":
+    if resolved in ("bf16", "fp16"):
         return ContigBF16Backend(arch, q_heads, kv_heads, head_dim, dtype)
     if arch.kv_backend_kind == "sm90_contig_fp8_vt":
         return SM90ContigFP8VTBackend(arch, q_heads, kv_heads, head_dim, dtype)

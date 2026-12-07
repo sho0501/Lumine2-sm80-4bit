@@ -510,9 +510,9 @@ KV cache precision, attention backends and architecture-specific kernel switches
   <tbody>
     <tr>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">KV_<wbr>CACHE_<wbr>DTYPE</code></td>
-      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">auto</code> | <code style="white-space: normal; overflow-wrap: anywhere;">fp8</code> | <code style="white-space: normal; overflow-wrap: anywhere;">bf16</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">auto</code> | <code style="white-space: normal; overflow-wrap: anywhere;">fp8</code> | <code style="white-space: normal; overflow-wrap: anywhere;">bf16</code> | <code style="white-space: normal; overflow-wrap: anywhere;">fp16</code></td>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">auto</code></td>
-      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">KV cache of the attention layers. auto selects fp8 on SM90/<wbr>SM120 and safe bf16 on SM80/<wbr>SM86/<wbr>SM89; fp8 falls back to bf16 on SM80/<wbr>SM86 (no hardware FP8) and enables paged FP8 on SM89+.</td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">KV cache of the attention layers. auto selects fp8 on SM90/<wbr>SM120, safe bf16 on SM80/<wbr>SM86/<wbr>SM89 and fp16 on SM75 (Turing); fp8 falls back to bf16 on SM80/<wbr>SM86 (no hardware FP8) and enables paged FP8 on SM89+.</td>
     </tr>
     <tr>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">ATTENTION_<wbr>BACKEND</code></td>

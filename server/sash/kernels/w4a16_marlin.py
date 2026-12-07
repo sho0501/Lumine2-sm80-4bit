@@ -154,6 +154,13 @@ def resolve_w4a16_backend(requested: str | None = None, *, is_cuda: bool = True)
             raise RuntimeError("W4A16_BACKEND=triton requested, but triton is not installed")
         return "triton"
     # auto
+    if is_cuda and torch.cuda.is_available():
+        # Marlin requires SM80+ (cp.async); pre-Ampere (Turing) always uses
+        # the Triton W4A16 backend (Split-K GEMV decode, dequant+cuBLAS
+        # prefill), regardless of whether a Marlin extension is importable.
+        from sash.kernels.arch_profile import get_device_capability_cached, is_pre_ampere
+        if is_pre_ampere(get_device_capability_cached()):
+            return "triton" if _HAS_TRITON else "torch"
     kind, _ = _probe_external_marlin()
     if kind is not None:
         return "marlin"
@@ -322,15 +329,16 @@ def unpack_int4_nk_to_bf16(
     w_scale: torch.Tensor,
     group_size: int = 128,
     zero_point: int = 8,
+    out_dtype: torch.dtype = torch.bfloat16,
 ) -> torch.Tensor:
-    """Reference unpack of [N, K//8] int32 + [N, K//gs] scale -> [N, K] bfloat16."""
+    """Reference unpack of [N, K//8] int32 + [N, K//gs] scale -> [N, K] out_dtype."""
     n, k_pack = w_packed.shape
     k = k_pack * 8
     shifts = torch.arange(0, 32, 4, dtype=torch.int32, device=w_packed.device)
     # [N, K//8, 8] -> [N, K]
     nibbles = ((w_packed.unsqueeze(-1) >> shifts) & 0xF).reshape(n, k)
-    signed = (nibbles - zero_point).to(torch.bfloat16)
-    scales_exp = w_scale.to(torch.bfloat16).repeat_interleave(group_size, dim=1)
+    signed = (nibbles - zero_point).to(out_dtype)
+    scales_exp = w_scale.to(out_dtype).repeat_interleave(group_size, dim=1)
     return signed * scales_exp
 
 
@@ -338,12 +346,13 @@ def unpack_int4_nk_to_bf16_fast(
     w_packed: torch.Tensor,
     w_scale: torch.Tensor,
     group_size: int = 128,
+    out_dtype: torch.dtype = torch.bfloat16,
 ) -> torch.Tensor:
-    """Fast CUDA Triton unpack (zp=8) -> [N, K] BF16, falling back to reference unpack on CPU."""
+    """Fast CUDA Triton unpack (zp=8) -> [N, K] out_dtype, falling back to reference unpack on CPU."""
     if _HAS_TRITON and w_packed.is_cuda and group_size in (32, 64, 128):
         n, k_pack = w_packed.shape
         k = k_pack * 8
-        out = torch.empty((n, k), dtype=torch.bfloat16, device=w_packed.device)
+        out = torch.empty((n, k), dtype=out_dtype, device=w_packed.device)
         block_p = 32
         grid = (n, triton.cdiv(k_pack, block_p))
         _unpack_int4_bf16_kernel[grid](
@@ -358,7 +367,7 @@ def unpack_int4_nk_to_bf16_fast(
             num_stages=1,
         )
         return out
-    return unpack_int4_nk_to_bf16(w_packed, w_scale, group_size=group_size)
+    return unpack_int4_nk_to_bf16(w_packed, w_scale, group_size=group_size, out_dtype=out_dtype)
 
 
 def _dequant_cublas_w4a16(
@@ -367,9 +376,10 @@ def _dequant_cublas_w4a16(
     w_scale: torch.Tensor,
     group_size: int,
 ) -> torch.Tensor:
-    """Unpack INT4->BF16 on the fly and run native cuBLAS BF16 linear (fast for large-M Prefill)."""
-    w_bf16 = unpack_int4_nk_to_bf16_fast(w_packed, w_scale, group_size=group_size)
-    return F.linear(x, w_bf16)
+    """Unpack INT4->activation dtype on the fly and run native cuBLAS linear (fast for large-M Prefill)."""
+    w_full = unpack_int4_nk_to_bf16_fast(w_packed, w_scale, group_size=group_size,
+                                         out_dtype=x.dtype)
+    return F.linear(x, w_full)
 
 
 if _HAS_TRITON:
@@ -1004,7 +1014,15 @@ class W4A16MarlinLinear:
         self.group_size = int(group_size)
         self.zero_point = int(zero_point)
         self.w_packed = w_packed.contiguous()
-        self.w_scale = w_scale.to(torch.bfloat16).contiguous()
+        # Scales live in the activation dtype: BF16 on SM80+, FP16 on
+        # pre-Ampere (the Triton GEMV multiplies activations by scales
+        # directly and Triton does not promote mixed FP16/BF16 operands).
+        _scale_dtype = torch.bfloat16
+        if w_packed.is_cuda and torch.cuda.is_available():
+            from sash.kernels.arch_profile import get_device_capability_cached, is_pre_ampere
+            if is_pre_ampere(get_device_capability_cached(w_packed.device)):
+                _scale_dtype = torch.float16
+        self.w_scale = w_scale.to(_scale_dtype).contiguous()
 
         req_backend = config.get_str("W4A16_BACKEND") if backend is None else str(backend)
         resolved = resolve_w4a16_backend(req_backend, is_cuda=self.w_packed.is_cuda)
@@ -1233,10 +1251,11 @@ class W4A16MarlinLinear:
             if m_tokens >= 64:
                 return _dequant_cublas_w4a16(x, self.w_packed, self.w_scale, self.group_size)
             return _triton_w4a16_gemm(x, self.w_packed, self.w_scale, self.group_size)
-        w_bf16 = unpack_int4_nk_to_bf16(
-            self.w_packed, self.w_scale, group_size=self.group_size, zero_point=self.zero_point
+        w_full = unpack_int4_nk_to_bf16(
+            self.w_packed, self.w_scale, group_size=self.group_size,
+            zero_point=self.zero_point, out_dtype=x.dtype
         )
-        return F.linear(x, w_bf16)
+        return F.linear(x, w_full)
 
     @classmethod
     def from_safetensors(
@@ -1263,7 +1282,13 @@ class W4A16MarlinLinear:
                 w = w[row_slice[0] : row_slice[1]]
             if col_slice is not None:
                 w = w[:, col_slice[0] : col_slice[1]]
-            return BF16Linear(w.contiguous().to(torch.bfloat16).to(device))
+            _w_dtype = torch.bfloat16
+            _dev = torch.device(device)
+            if _dev.type == "cuda" and torch.cuda.is_available():
+                from sash.kernels.arch_profile import get_device_capability_cached, is_pre_ampere
+                if is_pre_ampere(get_device_capability_cached(_dev)):
+                    _w_dtype = torch.float16
+            return BF16Linear(w.contiguous().to(_w_dtype).to(device))
         else:
             raise KeyError(f"Missing W4A16 or BF16 tensors for prefix {prefix!r}")
 

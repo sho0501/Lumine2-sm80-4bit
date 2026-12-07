@@ -67,7 +67,9 @@ class ArchProfileTests(unittest.TestCase):
         self.assertEqual(backend.nsplit, 32)
 
     def test_generic_capability_defaults(self):
-        for cap in ((7, 5), None):
+        # (7, 5) is no longer generic: SM75/Turing has its own profile
+        # (see test_sm75_profile.py).
+        for cap in (None,):
             with self.subTest(cap=cap):
                 prof = ap.resolve_arch_profile(cap, sm_count=128, kv_heads=4, env={})
                 self.assertEqual(prof.arch_name, "generic")

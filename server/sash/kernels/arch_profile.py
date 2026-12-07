@@ -75,6 +75,14 @@ class ArchProfile:
     default_kv_cache_dtype: str = "fp8"  # "bf16" on SM80/SM86/SM89, "fp8" on SM90/SM120
 
     @property
+    def is_sm75(self) -> bool:
+        return self.capability == (7, 5)
+
+    @property
+    def is_pre_ampere(self) -> bool:
+        return is_pre_ampere(self.capability)
+
+    @property
     def is_sm80(self) -> bool:
         return self.capability == (8, 0)
 
@@ -100,12 +108,23 @@ class ArchProfile:
 
 
 _SM_ARCH_NAMES = {
+    (7, 5): "sm75",
     (8, 0): "sm80",
     (8, 6): "sm86",
     (8, 9): "sm89",
     (9, 0): "sm90",
     (12, 0): "sm120",
 }
+
+
+def is_pre_ampere(capability: tuple[int, int] | None) -> bool:
+    """True for Turing-class GPUs (SM < 8.0, e.g. T4 / RTX 20 series).
+
+    Pre-Ampere hardware has no BF16 or FP8 tensor cores, no cp.async and
+    no FlashAttention build, so it needs the FP16 fallback paths.  The
+    (0, 0) "no CUDA device" sentinel is not pre-Ampere.
+    """
+    return capability is not None and capability != (0, 0) and capability < (8, 0)
 
 
 def resolve_arch_profile(
@@ -118,17 +137,21 @@ def resolve_arch_profile(
     cap = capability if capability is not None else (0, 0)
     is_90 = cap == (9, 0)
     is_80_family = cap in ((8, 0), (8, 6), (8, 9))
-    supports_fp8 = cap not in ((8, 0), (8, 6))
+    pre_ampere = is_pre_ampere(cap)
+    supports_fp8 = cap not in ((8, 0), (8, 6)) and not pre_ampere
 
     arch_name = _SM_ARCH_NAMES.get(cap, "generic")
     tp_size = config.get_int("TP_SIZE", environ=env)
     if tp_size not in (1, 2):
         raise ValueError(f"TP_SIZE must be 1 or 2, got {tp_size}")
     use_sm90_kv = is_90 and config.get_bool("SM90_FA3_KV", environ=env)
-    default_kv_dtype = "bf16" if is_80_family else "fp8"
+    if pre_ampere:
+        default_kv_dtype = "fp16"
+    else:
+        default_kv_dtype = "bf16" if is_80_family else "fp8"
     if use_sm90_kv:
         kv_backend_kind = "sm90_contig_fp8_vt"
-    elif default_kv_dtype == "bf16":
+    elif default_kv_dtype in ("bf16", "fp16"):
         kv_backend_kind = "contig_bf16"
     else:
         kv_backend_kind = "paged_fp8"

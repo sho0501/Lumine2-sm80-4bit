@@ -1432,9 +1432,9 @@ def gdn_prefill_preprocess(
     qk_2d  = q_raw.view(B * T, H_KEY, D)
     kk_2d  = k_raw.view(B * T, H_KEY, D)
 
-    q_out   = torch.empty(B * T, H_VAL, D, dtype=torch.bfloat16, device=q_raw.device)
+    q_out   = torch.empty(B * T, H_VAL, D, dtype=q_raw.dtype, device=q_raw.device)
     k_out   = torch.empty_like(q_out)
-    g_out   = torch.empty(B * T, H_VAL,    dtype=torch.bfloat16, device=q_raw.device)
+    g_out   = torch.empty(B * T, H_VAL,    dtype=q_raw.dtype, device=q_raw.device)
     beta_out = torch.empty_like(g_out)
 
     _gdn_preprocess_kernel[(B * T, H_VAL)](

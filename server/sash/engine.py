@@ -16,11 +16,18 @@ from sash.kernels.mtp_temperature import temperatures_from_env as mtp_temperatur
 from pathlib import Path
 from safetensors.torch import load_file
 from fla.ops.gated_delta_rule import chunk_gated_delta_rule
+from sash.kernels.arch_profile import get_arch_profile, get_device_capability_cached, is_pre_ampere
+
+_PRE_AMPERE = is_pre_ampere(get_device_capability_cached())
 try:
+    if _PRE_AMPERE:
+        # The causal_conv1d CUDA extension is built for SM80+; on Turing it
+        # imports fine but every kernel launch fails.  Use the portable
+        # PyTorch fallback there instead.
+        raise ImportError("causal_conv1d CUDA extension requires SM80+")
     from causal_conv1d import causal_conv1d_fn
 except ImportError:
     from sash.kernels.conv1d_fallback import causal_conv1d_fn_fallback as causal_conv1d_fn
-from sash.kernels.arch_profile import get_arch_profile
 from sash.kernels.fp8_fallback import (
     fp8_linear_rowwise_fallback,
     probe_scaled_mm_capabilities,
@@ -100,7 +107,10 @@ TP_RANK = get_tp_rank()
 DEVICE = f"cuda:{TP_RANK}" if TP_SIZE > 1 else "cuda"
 if TP_SIZE > 1 and torch.cuda.is_available():
     torch.cuda.set_device(TP_RANK)
-DTYPE  = torch.bfloat16
+# Pre-Ampere GPUs (Turing, SM < 8.0) have no BF16 tensor cores; the whole
+# stack runs in FP16 there, with FP32 accumulation inside the norm /
+# softmax / recurrence kernels.  SM80+ keeps BF16 exactly as before.
+DTYPE  = torch.float16 if _PRE_AMPERE else torch.bfloat16
 
 # ── geometry (derived from model config) ──────────────────────────────────────
 def _load_geometry(model_path):
@@ -191,6 +201,10 @@ FUSED_DECODE_NSPLIT = config.get_int("FUSED_DECODE_NSPLIT")
 DRAFT_VOCAB_PATH = config.get_str("DRAFT_VOCAB")
 REASONING_DRAFT_VOCAB_PATH = config.get_str("REASONING_DRAFT_VOCAB")
 PHASE_ADAPTIVE_DRAFT = config.get_bool("PHASE_ADAPTIVE_DRAFT")
+if _PRE_AMPERE and PHASE_ADAPTIVE_DRAFT:
+    # The phase-adaptive draft head kernel requires BF16 activations;
+    # pre-Ampere (FP16) uses the standard shortlist draft path instead.
+    PHASE_ADAPTIVE_DRAFT = False
 MTP_REASONING_TEMPERATURE, MTP_ACTION_TEMPERATURE = mtp_temperatures_from_env()
 # Full-vocab/fixed-shortlist proposals also need per-prefix phase tracking when
 # their temperatures differ. Equal temperatures need no extra phase kernels.
@@ -445,7 +459,7 @@ def _load_draft_head(w, lm_fp8_full=None, lm_s_full=None, tp_rank: int = 0, tp_s
     idx = torch.tensor(ids, dtype=torch.long, device=DEVICE)
     w.draft_ids = idx
     if is_w4a16:
-        w.draft_lm_bf16 = lm_w8.dequantize_rows(idx) if lm_w8 is not None else src_bf16[idx].contiguous()
+        w.draft_lm_bf16 = lm_w8.dequantize_rows(idx, dtype=DTYPE) if lm_w8 is not None else src_bf16[idx].contiguous()
         full_mb = (
             lm_w8.weight_int8.numel() / 1e6
             if lm_w8 is not None
@@ -500,7 +514,7 @@ def _load_reasoning_draft_head(w, src_fp8, src_s, tp_rank: int = 0, tp_size: int
         idx = torch.tensor(ids, dtype=torch.long, device=DEVICE)
         w.reason_draft_ids = idx
         lm_w8 = getattr(w, "lm_head_w8", None)
-        w.reason_draft_lm_bf16 = lm_w8.dequantize_rows(idx) if lm_w8 is not None else w.lm_bf16[idx].contiguous()
+        w.reason_draft_lm_bf16 = lm_w8.dequantize_rows(idx, dtype=DTYPE) if lm_w8 is not None else w.lm_bf16[idx].contiguous()
         full_mb = (
             lm_w8.weight_int8.numel() / 1e6
             if lm_w8 is not None

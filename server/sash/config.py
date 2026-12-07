@@ -167,11 +167,11 @@ SETTINGS: tuple[Setting, ...] = (
        "跳过启动时的 Triton 预热；最初的请求将触发即时编译（JIT）。", advanced=True),
     # ── kernels and hardware ─────────────────────────────────────────────────
     _s("KV_CACHE_DTYPE", "str", "auto", HARDWARE,
-       "KV cache of the attention layers. auto selects fp8 on SM90/SM120 and safe bf16 on SM80/SM86/SM89; "
+       "KV cache of the attention layers. auto selects fp8 on SM90/SM120, safe bf16 on SM80/SM86/SM89 and fp16 on SM75 (Turing); "
        "fp8 falls back to bf16 on SM80/SM86 (no hardware FP8) and enables paged FP8 on SM89+.",
        "注意力层 KV 缓存的数据类型。auto 在 SM90/SM120 上默认 fp8，在 SM80/SM86/SM89 上默认安全的 bf16；"
        "fp8 在不支持硬件 FP8 的 SM80/SM86 上自动回退到 bf16，在 SM89+ 上启用分页 FP8。",
-       choices=("auto", "fp8", "bf16")),
+       choices=("auto", "fp8", "bf16", "fp16")),
     _s("W4A16_BACKEND", "str", "auto", HARDWARE,
        "W4A16 linear kernel backend: auto (prefer Marlin CUDA extension if available, else Triton), "
        "marlin, triton, or torch.",
@@ -353,8 +353,14 @@ def recommended_backend() -> str:
     """FA3 only builds for Hopper, so it cannot be the default everywhere."""
     try:
         import torch
-        if torch.cuda.is_available() and torch.cuda.get_device_capability() != (9, 0):
-            return "fa2"
+        if torch.cuda.is_available():
+            cap = torch.cuda.get_device_capability()
+            if cap != (0, 0) and cap < (8, 0):
+                # FlashAttention has no pre-Ampere (Turing) build; the
+                # CUDA-graph-safe SDPA backend is the supported path.
+                return "sdpa"
+            if cap != (9, 0):
+                return "fa2"
     except Exception:
         pass
     return "fa3"
@@ -369,6 +375,18 @@ def apply_defaults(environ: MutableMapping[str, str] | None = None) -> None:
     if is_disabled(env.get("DRAFT_VOCAB")):
         env.setdefault("PHASE_ADAPTIVE_DRAFT", "0")
         env.setdefault("MTP_ACTION_GRAMMAR", "0")
+    # Pre-Ampere (Turing) has no BF16: the phase-adaptive draft head and
+    # its MTP grammar path require BF16 activations, so default them off
+    # there (the standard shortlist draft path is used instead).
+    try:
+        import torch
+        if torch.cuda.is_available():
+            _cap = torch.cuda.get_device_capability()
+            if _cap != (0, 0) and _cap < (8, 0):
+                env.setdefault("PHASE_ADAPTIVE_DRAFT", "0")
+                env.setdefault("MTP_ACTION_GRAMMAR", "0")
+    except Exception:
+        pass
     if "ACTION_GRAMMAR" in env and not get_bool("ACTION_GRAMMAR", environ=env):
         env.setdefault("MTP_ACTION_GRAMMAR", "0")
         env.setdefault("GRAMMAR_SPARSE_HEAD", "0")

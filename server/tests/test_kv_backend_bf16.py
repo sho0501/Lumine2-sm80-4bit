@@ -93,12 +93,13 @@ class SelectionTests(unittest.TestCase):
         self.assertEqual(config.get_str("KV_CACHE_DTYPE", environ={}), "auto")
         self.assertEqual(config.get_str("KV_CACHE_DTYPE", environ={"KV_CACHE_DTYPE": "bf16"}), "bf16")
         self.assertEqual(config.get_str("KV_CACHE_DTYPE", environ={"KV_CACHE_DTYPE": "fp8"}), "fp8")
-        for value in ("fp16", "BF16", "1"):
+        self.assertEqual(config.get_str("KV_CACHE_DTYPE", environ={"KV_CACHE_DTYPE": "fp16"}), "fp16")
+        for value in ("BF16", "1"):
             with self.subTest(value=value), self.assertRaisesRegex(ValueError, "KV_CACHE_DTYPE"):
                 config.validate({"KV_CACHE_DTYPE": value})
         prof = ap.resolve_arch_profile((12, 0), sm_count=170, kv_heads=KV_HEADS, env={})
-        with self.assertRaisesRegex(ValueError, "KV_CACHE_DTYPE"):
-            make_kv_backend(prof, Q_HEADS, KV_HEADS, HEAD_DIM, torch.bfloat16, "fp16")
+        backend = make_kv_backend(prof, Q_HEADS, KV_HEADS, HEAD_DIM, torch.float16, "fp16")
+        self.assertEqual(backend.kv_dtype_name, "fp16")
 
 
 class CacheTests(unittest.TestCase):

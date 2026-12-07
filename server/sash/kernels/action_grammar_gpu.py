@@ -212,6 +212,13 @@ class DeviceActionGrammar:
         full = (self.scan(tokens) == self.thought).any()
         if getattr(weights, 'lm_head_w8', None) is not None or getattr(weights, 'weight_quant', 'fp8') == 'w4a16' or getattr(weights, 'lm_bf16', None) is not None:
             full_head = weights.lm_head_w8 if getattr(weights, 'lm_head_w8', None) is not None else weights.lm_bf16
+            if hidden.dtype == torch.float16:
+                # Pre-Ampere (SM75) FP16 path: the phase draft head kernel
+                # requires BF16 activations, so compute the same projection
+                # with plain FP32 torch ops (graph-safe: no host sync, the
+                # reasoning/action choice is made with torch.where).
+                return _project_head_fp16_torch(
+                    hidden, full_head, self.short_bf16, self.ids, full)
             return phase_adaptive_draft_head_bf16(
                 hidden, full_head, self.short_bf16, self.ids, full).bfloat16()
         if tp_ctx is not None:
@@ -233,6 +240,64 @@ class DeviceActionGrammar:
         return phase_adaptive_draft_head(
             hidden, weights.lm_fp8, weights.lm_s, self.short_w, self.short_s,
             self.ids, full).bfloat16()
+
+
+def _project_head_fp16_torch(hidden, full_head, short_w, short_ids, full):
+    """FP16 (pre-Ampere) equivalent of phase_adaptive_draft_head_bf16 as
+    called from project(): FP32 output [rows, vocab] filled with -1e30,
+    shortlist columns from the shortlist head in action phase, and the
+    full head everywhere in reasoning phase (temperatures are 1.0 at
+    this call site, so no scaling applies)."""
+    x16 = hidden.reshape(-1, hidden.shape[-1])
+    rows = x16.shape[0]
+    if hasattr(full_head, "weight_int8"):
+        w_int8 = full_head.weight_int8
+        w_scale = full_head.weight_scale.reshape(-1, 1)
+        vocab = int(w_int8.shape[0])
+    else:
+        w_int8 = None
+        w_scale = None
+        vocab = int(full_head.shape[0])
+    try:
+        capturing = torch.cuda.is_current_stream_capturing()
+    except Exception:
+        capturing = False
+    if not capturing:
+        # Eager path: only compute the side the phase actually needs.
+        if bool(full):
+            return _full_head_logits_fp16(x16, full_head, w_int8, w_scale,
+                                          vocab).reshape(
+                                              *hidden.shape[:-1], vocab)
+        out = torch.full((rows, vocab), -1.0e30,
+                         dtype=torch.float32, device=x16.device)
+        out[:, short_ids] = (x16 @ short_w.to(x16.dtype).t()).float()
+        return out.reshape(*hidden.shape[:-1], vocab)
+    # Graph capture: no host sync on `full`; compute both sides and select
+    # on-device (the full side is chunked, see _full_head_logits_fp16).
+    out = torch.full((rows, vocab), -1.0e30,
+                     dtype=torch.float32, device=x16.device)
+    out[:, short_ids] = (x16 @ short_w.to(x16.dtype).t()).float()
+    full_logits = _full_head_logits_fp16(x16, full_head, w_int8, w_scale,
+                                         vocab)
+    out = torch.where(full, full_logits, out)
+    return out.reshape(*hidden.shape[:-1], vocab)
+
+
+def _full_head_logits_fp16(x16, full_head, w_int8, w_scale, vocab):
+    """Full-vocab head logits in FP32, computed in vocab chunks so the
+    dequantised 151936 x 2560 head is never materialised at once (a 16 GB
+    card cannot spare ~1.6 GB next to the resident weights and KV)."""
+    out = torch.empty((x16.shape[0], vocab), dtype=torch.float32,
+                      device=x16.device)
+    for s in range(0, vocab, 16384):
+        e = min(s + 16384, vocab)
+        if w_int8 is not None:
+            w_chunk = (w_int8[s:e].to(x16.dtype)
+                       * w_scale[s:e].to(x16.dtype))
+        else:
+            w_chunk = full_head[s:e].to(x16.dtype)
+        out[:, s:e] = (x16 @ w_chunk.t()).float()
+    return out
 
 
 def make_grammar(model_path, vocab, weights):
